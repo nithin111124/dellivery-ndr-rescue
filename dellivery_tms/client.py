@@ -143,6 +143,14 @@ class TMSClient:
     def store(self) -> SQLiteIdempotencyStore:
         return self._store
 
+    def has_background_budget(self, api_key: str | None = None, *, reserve_for_live: int = 10) -> bool:
+        """Return True when background outreach has budget without crowding live chats."""
+        resolved = self._resolve_api_key(api_key)
+        return self._limiter.has_background_budget(
+            hash_api_key(resolved),
+            reserve_for_live=reserve_for_live,
+        )
+
     def _resolve_api_key(self, api_key: str | None) -> str:
         candidate = api_key if api_key is not None else self._default_api_key
         if not isinstance(candidate, str) or not candidate.strip():

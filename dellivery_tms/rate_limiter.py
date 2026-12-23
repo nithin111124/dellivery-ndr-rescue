@@ -147,3 +147,18 @@ class RateLimiter:
             while bucket.timestamps and bucket.timestamps[0] <= cutoff:
                 bucket.timestamps.popleft()
             return len(bucket.timestamps)
+
+    def has_background_budget(self, key_hash: str, *, reserve_for_live: int = 10) -> bool:
+        """Return True when enough rate-limit headroom remains for background work."""
+        with self._lock:
+            bucket = self._buckets.get(key_hash)
+            if bucket is None:
+                return True
+            now = self._clock_fn()
+            if bucket.blocked_until > now:
+                return False
+            cutoff = now - self._window_seconds
+            while bucket.timestamps and bucket.timestamps[0] <= cutoff:
+                bucket.timestamps.popleft()
+            allowed_for_bg = max(1, self._max_rpm - max(0, int(reserve_for_live)))
+            return len(bucket.timestamps) < allowed_for_bg

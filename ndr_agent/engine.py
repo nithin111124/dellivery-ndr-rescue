@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 import re
 import threading
@@ -544,6 +544,8 @@ class ConversationEngine:
             masker = self._get_masker(conversation_id)
             masked_text = masker.mask(text)
             logger.info("Received message for conversation=%s lang=%s msg=%s", conversation_id, lang, masked_text)
+            reply_ts = (self._now_fn() if self._now_fn else datetime.now(timezone.utc)).isoformat()
+            conv = self._store.update_conversation(conversation_id, last_customer_reply_at=reply_ts)
             self._store.add_message(conversation_id, "customer", masked_text)
             self._store.add_shipment_event(
                 conv.awb,

@@ -47,6 +47,7 @@ _TEMPLATES: dict[str, dict[str, str]] = {
         "invalid_sunday": "Sorry, we don't deliver on Sundays ({date}). Please pick another day between {today} and {max_date}.",
         "invalid_date_range": "Sorry, {date} is outside the allowed window. Please pick a day between {today} and {max_date} (no Sundays).",
         "invalid_date_fmt": "Please give a delivery day between today and 3 days from now (no Sundays).",
+        "reminder": "Quick reminder regarding your shipment ({awb}): please let us know how you'd like to proceed so we can deliver your order.",
     },
     "hinglish": {
         "greet_unreachable": "Namaste! Aapka {brand} shipment ({awb}) deliver nahi ho paya kyunki aapse sampark nahi ho saka. Re-attempt ke liye kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur time slot (morning, afternoon, ya evening) theek rahega?",
@@ -92,6 +93,7 @@ _TEMPLATES: dict[str, dict[str, str]] = {
         "invalid_sunday": "Maaf kijiye, Sunday ({date}) ko delivery nahi hoti. Kripya {today} se {max_date} ke beech koi aur din chunein.",
         "invalid_date_range": "Maaf kijiye, {date} allowed window se bahar hai. Kripya {today} se {max_date} ke beech koi din chunein (Sunday chhodkar).",
         "invalid_date_fmt": "Kripya aaj se agle 3 din ke beech ka din batayein (Sunday chhodkar).",
+        "reminder": "Aapke shipment ({awb}) ke liye ek chhota reminder: kripya batayein aap delivery ke liye kya chahte hain taaki hum aapka order deliver kar sakein.",
     },
     "hi": {
         "greet_unreachable": "नमस्ते! आपसे संपर्क न हो पाने के कारण आपका {brand} शिपमेंट ({awb}) डिलीवर नहीं हो सका। पुनः प्रयास के लिए कौन सा दिन (आज से 3 दिन तक, रविवार छोड़कर) और समय (सुबह, दोपहर, या शाम) सही रहेगा?",
@@ -137,6 +139,7 @@ _TEMPLATES: dict[str, dict[str, str]] = {
         "invalid_sunday": "क्षमा करें, रविवार ({date}) को डिलीवरी नहीं होती। कृपया {today} से {max_date} के बीच कोई अन्य दिन चुनें।",
         "invalid_date_range": "क्षमा करें, {date} अनुमत सीमा से बाहर है। कृपया {today} से {max_date} के बीच कोई दिन चुनें (रविवार छोड़कर)।",
         "invalid_date_fmt": "कृपया आज से अगले 3 दिनों के बीच का दिन बताएं (रविवार छोड़कर)।",
+        "reminder": "आपके शिपमेंट ({awb}) के लिए एक रिमाइंडर: कृपया बताएं कि आप डिलीवरी के लिए क्या चाहते हैं ताकि हम आपका ऑर्डर डिलीवर कर सकें।",
     },
     "ta": {
         "greet_unreachable": "வணக்கம்! உங்களைத் தொடர்பு கொள்ள முடியாததால் உங்கள் {brand} பார்சல் ({awb}) டெலிவரி செய்யப்படவில்லை. மறு முயற்சிக்கு எந்த நாள் (இன்றிலிருந்து 3 நாட்களுக்குள், ஞாயிறு தவிர) மற்றும் நேரம் (காலை, மதியம், அல்லது மாலை) வசதியாக இருக்கும்?",
@@ -182,6 +185,7 @@ _TEMPLATES: dict[str, dict[str, str]] = {
         "invalid_sunday": "மன்னிக்கவும், ஞாயிற்றுக்கிழமை ({date}) டெலிவரி இல்லை. {today} முதல் {max_date} வரை வேறு நாளைத் தேர்ந்தெடுக்கவும்.",
         "invalid_date_range": "மன்னிக்கவும், {date} அனுமதிக்கப்பட்ட நாட்களுக்குள் இல்லை. {today} முதல் {max_date} வரை (ஞாயிறு தவிர) ஒரு நாளைத் தேர்ந்தெடுக்கவும்.",
         "invalid_date_fmt": "இன்றிலிருந்து அடுத்த 3 நாட்களுக்குள் (ஞாயிறு தவிர) ஒரு நாளைத் தெரிவிக்கவும்.",
+        "reminder": "உங்கள் பார்சல் ({awb}) தொடர்பான நினைவூட்டல்: உங்கள் ஆர்டரை டெலிவரி செய்ய நீங்கள் என்ன செய்ய விரும்புகிறீர்கள் எனத் தெரிவிக்கவும்.",
     },
 }
 

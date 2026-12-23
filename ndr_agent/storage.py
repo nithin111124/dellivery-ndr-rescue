@@ -40,8 +40,22 @@ class ConversationRecord:
     idempotency_key: str | None = None
     action_fingerprint: str | None = None
     needs_ops: bool = False
+    human_takeover: bool = False
+    last_customer_reply_at: str | None = None
     created_at: str = ""
     updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class OutreachJobRecord:
+    awb: str
+    attempt_no: int
+    conversation_id: str | None
+    phone_hash: str
+    status: str
+    initial_sent_at: str
+    reminder_sent_at: str | None
+    ops_flagged_at: str | None
 
 
 @dataclass(frozen=True)
@@ -90,6 +104,8 @@ class AgentStore(Protocol):
         idempotency_key: str | None = None,
         action_fingerprint: str | None = None,
         needs_ops: bool | None = None,
+        human_takeover: bool | None = None,
+        last_customer_reply_at: str | None = None,
         clear_proposed: bool = False,
     ) -> ConversationRecord: ...
     def add_message(self, conversation_id: str, role: str, content: str) -> None: ...
@@ -134,8 +150,22 @@ CREATE TABLE IF NOT EXISTS conversations (
     idempotency_key     TEXT,
     action_fingerprint  TEXT,
     needs_ops           INTEGER NOT NULL DEFAULT 0,
+    human_takeover      INTEGER NOT NULL DEFAULT 0,
+    last_customer_reply_at TEXT,
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outreach_jobs (
+    awb              TEXT NOT NULL,
+    attempt_no       INTEGER NOT NULL,
+    conversation_id  TEXT,
+    phone_hash       TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    initial_sent_at  TEXT NOT NULL,
+    reminder_sent_at TEXT,
+    ops_flagged_at   TEXT,
+    PRIMARY KEY (awb, attempt_no)
 );
 
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -187,8 +217,22 @@ CREATE TABLE IF NOT EXISTS conversations (
     idempotency_key     TEXT,
     action_fingerprint  TEXT,
     needs_ops           BOOLEAN NOT NULL DEFAULT FALSE,
+    human_takeover      BOOLEAN NOT NULL DEFAULT FALSE,
+    last_customer_reply_at TEXT,
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outreach_jobs (
+    awb              TEXT NOT NULL,
+    attempt_no       INTEGER NOT NULL,
+    conversation_id  TEXT,
+    phone_hash       TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    initial_sent_at  TEXT NOT NULL,
+    reminder_sent_at TEXT,
+    ops_flagged_at   TEXT,
+    PRIMARY KEY (awb, attempt_no)
 );
 
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -234,8 +278,23 @@ def _row_to_conv(row: Any) -> ConversationRecord:
         idempotency_key=row["idempotency_key"],
         action_fingerprint=row["action_fingerprint"],
         needs_ops=bool(row["needs_ops"]),
+        human_takeover=bool(row["human_takeover"]),
+        last_customer_reply_at=row["last_customer_reply_at"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def _row_to_outreach(row: Any) -> OutreachJobRecord:
+    return OutreachJobRecord(
+        awb=row["awb"],
+        attempt_no=int(row["attempt_no"]),
+        conversation_id=row["conversation_id"],
+        phone_hash=row["phone_hash"],
+        status=row["status"],
+        initial_sent_at=row["initial_sent_at"],
+        reminder_sent_at=row["reminder_sent_at"],
+        ops_flagged_at=row["ops_flagged_at"],
     )
 
 
@@ -282,6 +341,8 @@ class SQLiteAgentStore:
                 ("proposed_rto_reason", "TEXT"),
                 ("ndr_city", "TEXT"),
                 ("ndr_pincode", "TEXT"),
+                ("human_takeover", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("last_customer_reply_at", "TEXT"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_def}")
@@ -396,6 +457,8 @@ class SQLiteAgentStore:
         idempotency_key: str | None = None,
         action_fingerprint: str | None = None,
         needs_ops: bool | None = None,
+        human_takeover: bool | None = None,
+        last_customer_reply_at: str | None = None,
         clear_proposed: bool = False,
     ) -> ConversationRecord:
         def _tx() -> ConversationRecord:
@@ -419,6 +482,8 @@ class SQLiteAgentStore:
             new_idem = idempotency_key if idempotency_key is not None else cur_rec.idempotency_key
             new_fp = action_fingerprint if action_fingerprint is not None else cur_rec.action_fingerprint
             new_ops = int(needs_ops) if needs_ops is not None else int(cur_rec.needs_ops)
+            new_takeover = int(human_takeover) if human_takeover is not None else int(cur_rec.human_takeover)
+            new_reply_at = last_customer_reply_at if last_customer_reply_at is not None else cur_rec.last_customer_reply_at
             now = _utc_now_iso()
             self._conn.execute(
                 """
@@ -426,7 +491,8 @@ class SQLiteAgentStore:
                 SET state = ?, language = ?, pending_action = ?, proposed_date = ?, proposed_slot = ?,
                     proposed_line1 = ?, proposed_landmark = ?, proposed_city = ?,
                     proposed_pincode = ?, proposed_rto_reason = ?,
-                    idempotency_key = ?, action_fingerprint = ?, needs_ops = ?, updated_at = ?
+                    idempotency_key = ?, action_fingerprint = ?, needs_ops = ?,
+                    human_takeover = ?, last_customer_reply_at = ?, updated_at = ?
                 WHERE conversation_id = ?
                 """,
                 (
@@ -443,6 +509,8 @@ class SQLiteAgentStore:
                     new_idem,
                     new_fp,
                     new_ops,
+                    new_takeover,
+                    new_reply_at,
                     now,
                     conversation_id,
                 ),
@@ -508,6 +576,211 @@ class SQLiteAgentStore:
             ).fetchall()
             return [_row_to_event(r) for r in rows]
 
+    def claim_and_start_outreach(
+        self,
+        *,
+        awb: str,
+        attempt_no: int,
+        conversation_id: str,
+        phone_hash: str,
+        state: str,
+        language: str,
+        reason_code: str,
+        ndr_city: str | None,
+        ndr_pincode: str | None,
+        pending_action: str | None,
+        greeting: str,
+        now_iso: str,
+    ) -> OutreachJobRecord | None:
+        """Atomically claim (awb, attempt_no) and create conversation + greeting, or skip if opted-out/claimed."""
+
+        def _tx() -> OutreachJobRecord | None:
+            existing = self._conn.execute(
+                "SELECT * FROM outreach_jobs WHERE awb = ? AND attempt_no = ?",
+                (awb, int(attempt_no)),
+            ).fetchone()
+            if existing is not None:
+                return None
+
+            opted = self._conn.execute(
+                "SELECT 1 FROM opted_out_phones WHERE phone_hash = ?",
+                (phone_hash,),
+            ).fetchone()
+            if opted is not None:
+                self._conn.execute(
+                    """
+                    INSERT INTO outreach_jobs (
+                        awb, attempt_no, conversation_id, phone_hash, status,
+                        initial_sent_at, reminder_sent_at, ops_flagged_at
+                    ) VALUES (?, ?, NULL, ?, 'OPTED_OUT_SKIPPED', ?, NULL, NULL)
+                    """,
+                    (awb, int(attempt_no), phone_hash, now_iso),
+                )
+                details = json.dumps({"phone_hash": phone_hash, "attempt_no": int(attempt_no)}, separators=(",", ":"))
+                self._conn.execute(
+                    "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (?, NULL, 'conversation_blocked_opted_out', ?, ?)",
+                    (awb, details, now_iso),
+                )
+                return None
+
+            self._conn.execute(
+                """
+                INSERT INTO conversations (
+                    conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
+                    pending_action, proposed_date, proposed_slot, proposed_line1,
+                    proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
+                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
+                    human_takeover, last_customer_reply_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, 0, NULL, ?, ?)
+                """,
+                (
+                    conversation_id,
+                    awb,
+                    int(attempt_no),
+                    phone_hash,
+                    state,
+                    language,
+                    reason_code,
+                    pending_action,
+                    ndr_city,
+                    ndr_pincode,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            self._conn.execute(
+                "INSERT INTO conversation_messages (conversation_id, role, content, created_at) VALUES (?, 'assistant', ?, ?)",
+                (conversation_id, greeting, now_iso),
+            )
+            details = json.dumps(
+                {"attempt_no": int(attempt_no), "reason_code": reason_code, "language": language, "auto_outreach": True},
+                separators=(",", ":"),
+            )
+            self._conn.execute(
+                "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (?, ?, 'conversation_started', ?, ?)",
+                (awb, conversation_id, details, now_iso),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO outreach_jobs (
+                    awb, attempt_no, conversation_id, phone_hash, status,
+                    initial_sent_at, reminder_sent_at, ops_flagged_at
+                ) VALUES (?, ?, ?, ?, 'STARTED', ?, NULL, NULL)
+                """,
+                (awb, int(attempt_no), conversation_id, phone_hash, now_iso),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM outreach_jobs WHERE awb = ? AND attempt_no = ?",
+                (awb, int(attempt_no)),
+            ).fetchone()
+            return _row_to_outreach(row)
+
+        return self._run_immediate(_tx)
+
+    def list_active_outreach_jobs(self) -> list[tuple[OutreachJobRecord, ConversationRecord]]:
+        """List outreach jobs in STARTED or REMINDED state paired with their conversation."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT j.*, c.state AS c_state, c.language AS c_language, c.reason_code AS c_reason_code,
+                       c.pending_action AS c_pending_action, c.proposed_date AS c_proposed_date,
+                       c.proposed_slot AS c_proposed_slot, c.proposed_line1 AS c_proposed_line1,
+                       c.proposed_landmark AS c_proposed_landmark, c.proposed_city AS c_proposed_city,
+                       c.proposed_pincode AS c_proposed_pincode, c.proposed_rto_reason AS c_proposed_rto_reason,
+                       c.ndr_city AS c_ndr_city, c.ndr_pincode AS c_ndr_pincode,
+                       c.idempotency_key AS c_idempotency_key, c.action_fingerprint AS c_action_fingerprint,
+                       c.needs_ops AS c_needs_ops, c.human_takeover AS c_human_takeover,
+                       c.last_customer_reply_at AS c_last_customer_reply_at,
+                       c.created_at AS c_created_at, c.updated_at AS c_updated_at
+                FROM outreach_jobs j
+                JOIN conversations c ON j.conversation_id = c.conversation_id
+                WHERE j.status IN ('STARTED', 'REMINDED')
+                ORDER BY j.initial_sent_at ASC
+                """
+            ).fetchall()
+            out: list[tuple[OutreachJobRecord, ConversationRecord]] = []
+            for r in rows:
+                job = _row_to_outreach(r)
+                conv = ConversationRecord(
+                    conversation_id=r["conversation_id"],
+                    awb=r["awb"],
+                    attempt_no=int(r["attempt_no"]),
+                    phone_hash=r["phone_hash"],
+                    state=r["c_state"],
+                    language=r["c_language"],
+                    reason_code=r["c_reason_code"],
+                    pending_action=r["c_pending_action"],
+                    proposed_date=r["c_proposed_date"],
+                    proposed_slot=r["c_proposed_slot"],
+                    proposed_line1=r["c_proposed_line1"],
+                    proposed_landmark=r["c_proposed_landmark"],
+                    proposed_city=r["c_proposed_city"],
+                    proposed_pincode=r["c_proposed_pincode"],
+                    proposed_rto_reason=r["c_proposed_rto_reason"],
+                    ndr_city=r["c_ndr_city"],
+                    ndr_pincode=r["c_ndr_pincode"],
+                    idempotency_key=r["c_idempotency_key"],
+                    action_fingerprint=r["c_action_fingerprint"],
+                    needs_ops=bool(r["c_needs_ops"]),
+                    human_takeover=bool(r["c_human_takeover"]),
+                    last_customer_reply_at=r["c_last_customer_reply_at"],
+                    created_at=r["c_created_at"],
+                    updated_at=r["c_updated_at"],
+                )
+                out.append((job, conv))
+            return out
+
+    def mark_outreach_reminded(
+        self,
+        *,
+        awb: str,
+        attempt_no: int,
+        conversation_id: str,
+        reminder_text: str,
+        now_iso: str,
+    ) -> None:
+        def _tx() -> None:
+            self._conn.execute(
+                "UPDATE outreach_jobs SET status = 'REMINDED', reminder_sent_at = ? WHERE awb = ? AND attempt_no = ? AND status = 'STARTED'",
+                (now_iso, awb, int(attempt_no)),
+            )
+            self._conn.execute(
+                "INSERT INTO conversation_messages (conversation_id, role, content, created_at) VALUES (?, 'assistant', ?, ?)",
+                (conversation_id, reminder_text, now_iso),
+            )
+            self._conn.execute(
+                "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (?, ?, 'reminder_sent', '{}', ?)",
+                (awb, conversation_id, now_iso),
+            )
+
+        self._run_immediate(_tx)
+
+    def mark_outreach_ops(
+        self,
+        *,
+        awb: str,
+        attempt_no: int,
+        conversation_id: str,
+        reason: str,
+        now_iso: str,
+    ) -> None:
+        def _tx() -> None:
+            self._conn.execute(
+                "UPDATE outreach_jobs SET status = 'NEEDS_OPS', ops_flagged_at = ? WHERE awb = ? AND attempt_no = ?",
+                (now_iso, awb, int(attempt_no)),
+            )
+            self._conn.execute(
+                "UPDATE conversations SET state = 'NEEDS_OPS', needs_ops = 1, updated_at = ? WHERE conversation_id = ?",
+                (now_iso, conversation_id),
+            )
+            details = json.dumps({"reason": reason}, separators=(",", ":"))
+            self._conn.execute(
+                "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (?, ?, 'flagged_for_ops', ?, ?)",
+                (awb, conversation_id, details, now_iso),
+            )
+
+        self._run_immediate(_tx)
+
 
 class PostgresAgentStore:
     """Thread-safe Postgres store for conversations, opt-outs, and shipment timelines."""
@@ -537,6 +810,8 @@ class PostgresAgentStore:
                 ("proposed_rto_reason", "TEXT"),
                 ("ndr_city", "TEXT"),
                 ("ndr_pincode", "TEXT"),
+                ("human_takeover", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("last_customer_reply_at", "TEXT"),
             ):
                 cur.execute(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
             self._conn.commit()
@@ -645,6 +920,8 @@ class PostgresAgentStore:
         idempotency_key: str | None = None,
         action_fingerprint: str | None = None,
         needs_ops: bool | None = None,
+        human_takeover: bool | None = None,
+        last_customer_reply_at: str | None = None,
         clear_proposed: bool = False,
     ) -> ConversationRecord:
         def _tx(cur) -> ConversationRecord:
@@ -669,6 +946,8 @@ class PostgresAgentStore:
             new_idem = idempotency_key if idempotency_key is not None else cur_rec.idempotency_key
             new_fp = action_fingerprint if action_fingerprint is not None else cur_rec.action_fingerprint
             new_ops = bool(needs_ops) if needs_ops is not None else bool(cur_rec.needs_ops)
+            new_takeover = bool(human_takeover) if human_takeover is not None else bool(cur_rec.human_takeover)
+            new_reply_at = last_customer_reply_at if last_customer_reply_at is not None else cur_rec.last_customer_reply_at
             now = _utc_now_iso()
             cur.execute(
                 """
@@ -676,7 +955,8 @@ class PostgresAgentStore:
                 SET state = %s, language = %s, pending_action = %s, proposed_date = %s, proposed_slot = %s,
                     proposed_line1 = %s, proposed_landmark = %s, proposed_city = %s,
                     proposed_pincode = %s, proposed_rto_reason = %s,
-                    idempotency_key = %s, action_fingerprint = %s, needs_ops = %s, updated_at = %s
+                    idempotency_key = %s, action_fingerprint = %s, needs_ops = %s,
+                    human_takeover = %s, last_customer_reply_at = %s, updated_at = %s
                 WHERE conversation_id = %s
                 """,
                 (
@@ -693,6 +973,8 @@ class PostgresAgentStore:
                     new_idem,
                     new_fp,
                     new_ops,
+                    new_takeover,
+                    new_reply_at,
                     now,
                     conversation_id,
                 ),
@@ -750,6 +1032,207 @@ class PostgresAgentStore:
             cur = self._conn.cursor()
             cur.execute("SELECT * FROM shipment_events WHERE awb = %s ORDER BY id ASC", (awb,))
             return [_row_to_event(r) for r in cur.fetchall()]
+
+    def claim_and_start_outreach(
+        self,
+        *,
+        awb: str,
+        attempt_no: int,
+        conversation_id: str,
+        phone_hash: str,
+        state: str,
+        language: str,
+        reason_code: str,
+        ndr_city: str | None,
+        ndr_pincode: str | None,
+        pending_action: str | None,
+        greeting: str,
+        now_iso: str,
+    ) -> OutreachJobRecord | None:
+        def _tx(cur) -> OutreachJobRecord | None:
+            cur.execute(
+                "SELECT * FROM outreach_jobs WHERE awb = %s AND attempt_no = %s FOR UPDATE",
+                (awb, int(attempt_no)),
+            )
+            if cur.fetchone() is not None:
+                return None
+
+            cur.execute("SELECT 1 FROM opted_out_phones WHERE phone_hash = %s", (phone_hash,))
+            if cur.fetchone() is not None:
+                cur.execute(
+                    """
+                    INSERT INTO outreach_jobs (
+                        awb, attempt_no, conversation_id, phone_hash, status,
+                        initial_sent_at, reminder_sent_at, ops_flagged_at
+                    ) VALUES (%s, %s, NULL, %s, 'OPTED_OUT_SKIPPED', %s, NULL, NULL)
+                    ON CONFLICT (awb, attempt_no) DO NOTHING
+                    """,
+                    (awb, int(attempt_no), phone_hash, now_iso),
+                )
+                details = json.dumps({"phone_hash": phone_hash, "attempt_no": int(attempt_no)}, separators=(",", ":"))
+                cur.execute(
+                    "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (%s, NULL, 'conversation_blocked_opted_out', %s, %s)",
+                    (awb, details, now_iso),
+                )
+                return None
+
+            cur.execute(
+                """
+                INSERT INTO conversations (
+                    conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
+                    pending_action, proposed_date, proposed_slot, proposed_line1,
+                    proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
+                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
+                    human_takeover, last_customer_reply_at, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, FALSE, NULL, %s, %s)
+                """,
+                (
+                    conversation_id,
+                    awb,
+                    int(attempt_no),
+                    phone_hash,
+                    state,
+                    language,
+                    reason_code,
+                    pending_action,
+                    ndr_city,
+                    ndr_pincode,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            cur.execute(
+                "INSERT INTO conversation_messages (conversation_id, role, content, created_at) VALUES (%s, 'assistant', %s, %s)",
+                (conversation_id, greeting, now_iso),
+            )
+            details = json.dumps(
+                {"attempt_no": int(attempt_no), "reason_code": reason_code, "language": language, "auto_outreach": True},
+                separators=(",", ":"),
+            )
+            cur.execute(
+                "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (%s, %s, 'conversation_started', %s, %s)",
+                (awb, conversation_id, details, now_iso),
+            )
+            cur.execute(
+                """
+                INSERT INTO outreach_jobs (
+                    awb, attempt_no, conversation_id, phone_hash, status,
+                    initial_sent_at, reminder_sent_at, ops_flagged_at
+                ) VALUES (%s, %s, %s, %s, 'STARTED', %s, NULL, NULL)
+                """,
+                (awb, int(attempt_no), conversation_id, phone_hash, now_iso),
+            )
+            cur.execute(
+                "SELECT * FROM outreach_jobs WHERE awb = %s AND attempt_no = %s",
+                (awb, int(attempt_no)),
+            )
+            return _row_to_outreach(cur.fetchone())
+
+        return self._run_tx(_tx)
+
+    def list_active_outreach_jobs(self) -> list[tuple[OutreachJobRecord, ConversationRecord]]:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                SELECT j.*, c.state AS c_state, c.language AS c_language, c.reason_code AS c_reason_code,
+                       c.pending_action AS c_pending_action, c.proposed_date AS c_proposed_date,
+                       c.proposed_slot AS c_proposed_slot, c.proposed_line1 AS c_proposed_line1,
+                       c.proposed_landmark AS c_proposed_landmark, c.proposed_city AS c_proposed_city,
+                       c.proposed_pincode AS c_proposed_pincode, c.proposed_rto_reason AS c_proposed_rto_reason,
+                       c.ndr_city AS c_ndr_city, c.ndr_pincode AS c_ndr_pincode,
+                       c.idempotency_key AS c_idempotency_key, c.action_fingerprint AS c_action_fingerprint,
+                       c.needs_ops AS c_needs_ops, c.human_takeover AS c_human_takeover,
+                       c.last_customer_reply_at AS c_last_customer_reply_at,
+                       c.created_at AS c_created_at, c.updated_at AS c_updated_at
+                FROM outreach_jobs j
+                JOIN conversations c ON j.conversation_id = c.conversation_id
+                WHERE j.status IN ('STARTED', 'REMINDED')
+                ORDER BY j.initial_sent_at ASC
+                """
+            )
+            out: list[tuple[OutreachJobRecord, ConversationRecord]] = []
+            for r in cur.fetchall():
+                job = _row_to_outreach(r)
+                conv = ConversationRecord(
+                    conversation_id=r["conversation_id"],
+                    awb=r["awb"],
+                    attempt_no=int(r["attempt_no"]),
+                    phone_hash=r["phone_hash"],
+                    state=r["c_state"],
+                    language=r["c_language"],
+                    reason_code=r["c_reason_code"],
+                    pending_action=r["c_pending_action"],
+                    proposed_date=r["c_proposed_date"],
+                    proposed_slot=r["c_proposed_slot"],
+                    proposed_line1=r["c_proposed_line1"],
+                    proposed_landmark=r["c_proposed_landmark"],
+                    proposed_city=r["c_proposed_city"],
+                    proposed_pincode=r["c_proposed_pincode"],
+                    proposed_rto_reason=r["c_proposed_rto_reason"],
+                    ndr_city=r["c_ndr_city"],
+                    ndr_pincode=r["c_ndr_pincode"],
+                    idempotency_key=r["c_idempotency_key"],
+                    action_fingerprint=r["c_action_fingerprint"],
+                    needs_ops=bool(r["c_needs_ops"]),
+                    human_takeover=bool(r["c_human_takeover"]),
+                    last_customer_reply_at=r["c_last_customer_reply_at"],
+                    created_at=r["c_created_at"],
+                    updated_at=r["c_updated_at"],
+                )
+                out.append((job, conv))
+            return out
+
+    def mark_outreach_reminded(
+        self,
+        *,
+        awb: str,
+        attempt_no: int,
+        conversation_id: str,
+        reminder_text: str,
+        now_iso: str,
+    ) -> None:
+        def _tx(cur) -> None:
+            cur.execute(
+                "UPDATE outreach_jobs SET status = 'REMINDED', reminder_sent_at = %s WHERE awb = %s AND attempt_no = %s AND status = 'STARTED'",
+                (now_iso, awb, int(attempt_no)),
+            )
+            cur.execute(
+                "INSERT INTO conversation_messages (conversation_id, role, content, created_at) VALUES (%s, 'assistant', %s, %s)",
+                (conversation_id, reminder_text, now_iso),
+            )
+            cur.execute(
+                "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (%s, %s, 'reminder_sent', '{}', %s)",
+                (awb, conversation_id, now_iso),
+            )
+
+        self._run_tx(_tx)
+
+    def mark_outreach_ops(
+        self,
+        *,
+        awb: str,
+        attempt_no: int,
+        conversation_id: str,
+        reason: str,
+        now_iso: str,
+    ) -> None:
+        def _tx(cur) -> None:
+            cur.execute(
+                "UPDATE outreach_jobs SET status = 'NEEDS_OPS', ops_flagged_at = %s WHERE awb = %s AND attempt_no = %s",
+                (now_iso, awb, int(attempt_no)),
+            )
+            cur.execute(
+                "UPDATE conversations SET state = 'NEEDS_OPS', needs_ops = TRUE, updated_at = %s WHERE conversation_id = %s",
+                (now_iso, conversation_id),
+            )
+            details = json.dumps({"reason": reason}, separators=(",", ":"))
+            cur.execute(
+                "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (%s, %s, 'flagged_for_ops', %s, %s)",
+                (awb, conversation_id, details, now_iso),
+            )
+
+        self._run_tx(_tx)
 
 
 def create_agent_store(

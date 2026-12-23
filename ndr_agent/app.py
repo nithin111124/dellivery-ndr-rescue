@@ -121,6 +121,7 @@ def create_default_app() -> FastAPI:
 
     from dellivery_tms.client import TMSClient
     from .llm import GeminiExtractor
+    from .outreach import OutreachWorker, is_auto_outreach_enabled
     from .storage import create_agent_store
 
     load_dotenv(os.path.join(os.getcwd(), ".env"))
@@ -132,9 +133,16 @@ def create_default_app() -> FastAPI:
     llm = GeminiExtractor()
     engine = ConversationEngine(tms_client=tms_client, store=store, llm=llm)
     app = create_app(engine=engine, store=store)
+    outreach_worker = OutreachWorker(tms_client=tms_client, store=store)
+
+    @app.on_event("startup")
+    def _startup() -> None:
+        if is_auto_outreach_enabled():
+            outreach_worker.start()
 
     @app.on_event("shutdown")
     def _shutdown() -> None:
+        outreach_worker.stop()
         llm.close()
         tms_client.close()
         store.close()
