@@ -9,6 +9,7 @@ import threading
 from typing import Any
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+([^\s\"',;]+)")
+_CHAT_TOKEN_PATH_RE = re.compile(r"(/c/)[A-Za-z0-9_-]{16,}")
 _BEARER_BYTES_RE = re.compile(rb"(?i)\bBearer\s+([^\s\"',;]+)")
 _JSON_KEY_RE = re.compile(
     r'(?i)("?(?:api_key|apikey|token|authorization)"?\s*[:=]\s*["\']?)([^"\'\s,}]+)(["\']?)'
@@ -66,6 +67,7 @@ def redact_secrets(text: str, known_keys: tuple[str, ...] | list[str] | set[str]
     if not text:
         return text
     result = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    result = _CHAT_TOKEN_PATH_RE.sub(r"\1[REDACTED]", result)
     result = _JSON_KEY_RE.sub(r"\1[REDACTED]\3", result)
     for key in sorted(known_keys, key=len, reverse=True):
         if key and key in result:

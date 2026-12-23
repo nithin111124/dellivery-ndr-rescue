@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import threading
 from typing import Any, Callable, Protocol
@@ -42,6 +43,8 @@ class ConversationRecord:
     needs_ops: bool = False
     human_takeover: bool = False
     last_customer_reply_at: str | None = None
+    chat_token: str = ""
+    started_by: str = "eval"
     created_at: str = ""
     updated_at: str = ""
 
@@ -85,8 +88,11 @@ class AgentStore(Protocol):
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
         pending_action: str | None = None,
+        started_by: str = "eval",
     ) -> ConversationRecord: ...
     def get_conversation(self, conversation_id: str) -> ConversationRecord | None: ...
+    def get_conversation_by_token(self, chat_token: str) -> ConversationRecord | None: ...
+    def get_latest_conversation_by_awb(self, awb: str) -> ConversationRecord | None: ...
     def update_conversation(
         self,
         conversation_id: str,
@@ -152,9 +158,12 @@ CREATE TABLE IF NOT EXISTS conversations (
     needs_ops           INTEGER NOT NULL DEFAULT 0,
     human_takeover      INTEGER NOT NULL DEFAULT 0,
     last_customer_reply_at TEXT,
+    chat_token          TEXT,
+    started_by          TEXT NOT NULL DEFAULT 'eval',
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token);
 
 CREATE TABLE IF NOT EXISTS outreach_jobs (
     awb              TEXT NOT NULL,
@@ -219,9 +228,12 @@ CREATE TABLE IF NOT EXISTS conversations (
     needs_ops           BOOLEAN NOT NULL DEFAULT FALSE,
     human_takeover      BOOLEAN NOT NULL DEFAULT FALSE,
     last_customer_reply_at TEXT,
+    chat_token          TEXT,
+    started_by          TEXT NOT NULL DEFAULT 'eval',
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token);
 
 CREATE TABLE IF NOT EXISTS outreach_jobs (
     awb              TEXT NOT NULL,
@@ -280,6 +292,8 @@ def _row_to_conv(row: Any) -> ConversationRecord:
         needs_ops=bool(row["needs_ops"]),
         human_takeover=bool(row["human_takeover"]),
         last_customer_reply_at=row["last_customer_reply_at"],
+        chat_token=row["chat_token"] or "",
+        started_by=row["started_by"] or "eval",
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -343,6 +357,8 @@ class SQLiteAgentStore:
                 ("ndr_pincode", "TEXT"),
                 ("human_takeover", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("last_customer_reply_at", "TEXT"),
+                ("chat_token", "TEXT"),
+                ("started_by", "TEXT NOT NULL DEFAULT 'eval'"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_def}")
@@ -397,17 +413,20 @@ class SQLiteAgentStore:
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
         pending_action: str | None = None,
+        started_by: str = "eval",
     ) -> ConversationRecord:
         def _tx() -> ConversationRecord:
             now = _utc_now_iso()
+            token = secrets.token_urlsafe(32)
             self._conn.execute(
                 """
                 INSERT INTO conversations (
                     conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
-                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, ?, ?)
+                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
+                    chat_token, started_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -420,6 +439,8 @@ class SQLiteAgentStore:
                     pending_action,
                     ndr_city,
                     ndr_pincode,
+                    token,
+                    started_by,
                     now,
                     now,
                 ),
@@ -437,6 +458,22 @@ class SQLiteAgentStore:
             row = self._conn.execute(
                 "SELECT * FROM conversations WHERE conversation_id = ?",
                 (conversation_id,),
+            ).fetchone()
+            return _row_to_conv(row) if row is not None else None
+
+    def get_conversation_by_token(self, chat_token: str) -> ConversationRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM conversations WHERE chat_token = ?",
+                (chat_token,),
+            ).fetchone()
+            return _row_to_conv(row) if row is not None else None
+
+    def get_latest_conversation_by_awb(self, awb: str) -> ConversationRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM conversations WHERE awb = ? ORDER BY created_at DESC LIMIT 1",
+                (awb,),
             ).fetchone()
             return _row_to_conv(row) if row is not None else None
 
@@ -623,6 +660,7 @@ class SQLiteAgentStore:
                 )
                 return None
 
+            token = secrets.token_urlsafe(32)
             self._conn.execute(
                 """
                 INSERT INTO conversations (
@@ -630,8 +668,8 @@ class SQLiteAgentStore:
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
                     ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
-                    human_takeover, last_customer_reply_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, 0, NULL, ?, ?)
+                    human_takeover, last_customer_reply_at, chat_token, started_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, 0, NULL, ?, 'outreach', ?, ?)
                 """,
                 (
                     conversation_id,
@@ -644,6 +682,7 @@ class SQLiteAgentStore:
                     pending_action,
                     ndr_city,
                     ndr_pincode,
+                    token,
                     now_iso,
                     now_iso,
                 ),
@@ -812,6 +851,8 @@ class PostgresAgentStore:
                 ("ndr_pincode", "TEXT"),
                 ("human_takeover", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("last_customer_reply_at", "TEXT"),
+                ("chat_token", "TEXT"),
+                ("started_by", "TEXT NOT NULL DEFAULT 'eval'"),
             ):
                 cur.execute(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
             self._conn.commit()
@@ -864,17 +905,20 @@ class PostgresAgentStore:
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
         pending_action: str | None = None,
+        started_by: str = "eval",
     ) -> ConversationRecord:
         def _tx(cur) -> ConversationRecord:
             now = _utc_now_iso()
+            token = secrets.token_urlsafe(32)
             cur.execute(
                 """
                 INSERT INTO conversations (
                     conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
-                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, %s, %s)
+                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
+                    chat_token, started_by, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, %s, %s, %s, %s)
                 """,
                 (
                     conversation_id,
@@ -887,6 +931,8 @@ class PostgresAgentStore:
                     pending_action,
                     ndr_city,
                     ndr_pincode,
+                    token,
+                    started_by,
                     now,
                     now,
                 ),
@@ -900,6 +946,20 @@ class PostgresAgentStore:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("SELECT * FROM conversations WHERE conversation_id = %s", (conversation_id,))
+            row = cur.fetchone()
+            return _row_to_conv(row) if row is not None else None
+
+    def get_conversation_by_token(self, chat_token: str) -> ConversationRecord | None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("SELECT * FROM conversations WHERE chat_token = %s", (chat_token,))
+            row = cur.fetchone()
+            return _row_to_conv(row) if row is not None else None
+
+    def get_latest_conversation_by_awb(self, awb: str) -> ConversationRecord | None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("SELECT * FROM conversations WHERE awb = %s ORDER BY created_at DESC LIMIT 1", (awb,))
             row = cur.fetchone()
             return _row_to_conv(row) if row is not None else None
 
@@ -1076,6 +1136,7 @@ class PostgresAgentStore:
                 )
                 return None
 
+            token = secrets.token_urlsafe(32)
             cur.execute(
                 """
                 INSERT INTO conversations (
@@ -1083,8 +1144,8 @@ class PostgresAgentStore:
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
                     ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
-                    human_takeover, last_customer_reply_at, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, FALSE, NULL, %s, %s)
+                    human_takeover, last_customer_reply_at, chat_token, started_by, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, FALSE, NULL, %s, 'outreach', %s, %s)
                 """,
                 (
                     conversation_id,
@@ -1097,6 +1158,7 @@ class PostgresAgentStore:
                     pending_action,
                     ndr_city,
                     ndr_pincode,
+                    token,
                     now_iso,
                     now_iso,
                 ),

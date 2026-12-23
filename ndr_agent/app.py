@@ -7,16 +7,20 @@ import os
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
 from .engine import (
+    MAX_MESSAGE_LENGTH,
     ConversationEngine,
     ConversationNotFoundError,
+    MessageTooLongError,
     MissingSessionKeyError,
     OptedOutCustomerError,
 )
 from .storage import AgentStore
+from .web_chat import render_web_chat_html
 
 
 def is_eval_hooks_enabled() -> bool:
@@ -30,6 +34,15 @@ class StartConversationRequest(BaseModel):
 
 
 class SendMessageRequest(BaseModel):
+    text: str
+
+
+class WebChatMessageRequest(BaseModel):
+    text: str
+    client_msg_id: str | None = None
+
+
+class OpsMessageRequest(BaseModel):
     text: str
 
 
@@ -111,6 +124,92 @@ def create_app(
                 for e in events
             ],
         }
+
+    @app.get("/api/ops/shipments/{awb}/chat-link", dependencies=[Depends(require_ops_auth)])
+    def get_ops_chat_link(awb: str) -> dict[str, Any]:
+        conv = store.get_latest_conversation_by_awb(awb)
+        if conv is None or not conv.chat_token:
+            raise HTTPException(status_code=404, detail="No conversation found for AWB")
+        return {
+            "awb": conv.awb,
+            "conversation_id": conv.conversation_id,
+            "chat_url": f"/c/{conv.chat_token}",
+        }
+
+    @app.post("/api/ops/conversations/{conversation_id}/takeover", dependencies=[Depends(require_ops_auth)])
+    def ops_takeover(conversation_id: str) -> dict[str, Any]:
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        store.update_conversation(conversation_id, human_takeover=True)
+        store.add_shipment_event(conv.awb, "human_takeover_started", {}, conversation_id=conversation_id)
+        return {"conversation_id": conversation_id, "human_takeover": True}
+
+    @app.post("/api/ops/conversations/{conversation_id}/release", dependencies=[Depends(require_ops_auth)])
+    def ops_release(conversation_id: str) -> dict[str, Any]:
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        store.update_conversation(conversation_id, human_takeover=False)
+        store.add_shipment_event(conv.awb, "human_takeover_released", {}, conversation_id=conversation_id)
+        return {"conversation_id": conversation_id, "human_takeover": False}
+
+    @app.post("/api/ops/conversations/{conversation_id}/messages", dependencies=[Depends(require_ops_auth)])
+    def ops_send_message(conversation_id: str, req: OpsMessageRequest) -> dict[str, Any]:
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        cleaned = req.text.strip()
+        if not cleaned or len(cleaned) > MAX_MESSAGE_LENGTH:
+            raise HTTPException(status_code=400, detail="Invalid message length")
+        if not conv.human_takeover:
+            store.update_conversation(conversation_id, human_takeover=True)
+        store.add_message(conversation_id, "ops", cleaned)
+        store.add_shipment_event(conv.awb, "ops_message_sent", {}, conversation_id=conversation_id)
+        return {"conversation_id": conversation_id, "human_takeover": True, "messages": [{"role": "ops", "content": cleaned}]}
+
+    @app.get("/c/{chat_token}", response_class=HTMLResponse)
+    def web_chat_page(chat_token: str) -> HTMLResponse:
+        conv = store.get_conversation_by_token(chat_token)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Chat link not found")
+        return HTMLResponse(
+            content=render_web_chat_html(
+                awb=conv.awb,
+                chat_token=chat_token,
+                max_length=MAX_MESSAGE_LENGTH,
+            )
+        )
+
+    @app.get("/c/{chat_token}/messages")
+    def web_chat_messages(chat_token: str) -> dict[str, Any]:
+        conv = store.get_conversation_by_token(chat_token)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Chat link not found")
+        return {
+            "awb": conv.awb,
+            "state": conv.state,
+            "human_takeover": conv.human_takeover,
+            "messages": store.list_messages(conv.conversation_id),
+        }
+
+    @app.post("/c/{chat_token}/messages")
+    def web_chat_send_message(chat_token: str, req: WebChatMessageRequest) -> dict[str, Any]:
+        conv = store.get_conversation_by_token(chat_token)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Chat link not found")
+        if not req.text.strip():
+            raise HTTPException(status_code=400, detail="Message cannot be empty")
+        try:
+            return engine.handle_message(
+                conversation_id=conv.conversation_id,
+                text=req.text,
+                client_msg_id=req.client_msg_id,
+            )
+        except MessageTooLongError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except MissingSessionKeyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return app
 

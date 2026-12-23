@@ -193,11 +193,11 @@ class MultilingualTests(unittest.TestCase):
         )
         cid2 = down_engine.start_conversation(awb=awb2, tms_api_key="k4")["conversation_id"]
 
-        # 1st LLM 429 -> asks again, nothing written
-        down_engine.handle_message(conversation_id=cid2, text="maybe tomorrow")
+        # 1st LLM 429 on ambiguous message -> asks again, nothing written
+        down_engine.handle_message(conversation_id=cid2, text="tomorrow or Friday?")
         self.assertEqual(self.tms_server.reattempt_count(awb2), 0)
-        # 2nd LLM 429 -> flags chat for ops!
-        r_ops = down_engine.handle_message(conversation_id=cid2, text="tomorrow please")
+        # 2nd LLM 429 on ambiguous message -> flags chat for ops!
+        r_ops = down_engine.handle_message(conversation_id=cid2, text="morning or evening?")
         self.assertEqual(self.store.get_conversation(cid2).state, STATE_NEEDS_OPS)
         self.assertTrue(self.store.get_conversation(cid2).needs_ops)
         self.assertIn("ops team", r_ops["messages"][0]["text"].lower())

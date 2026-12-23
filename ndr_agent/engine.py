@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import os
 import re
 import threading
 from typing import Any, Callable
@@ -21,7 +22,7 @@ from .address_parser import (
 )
 from .dates import resolve_relative_date_ist
 from .i18n import detect_language_update, normalize_preferred_language
-from .llm import LLMExtractionError, LLMExtractor, LLMRateLimitError
+from .llm import ExtractionResult, LLMExtractionError, LLMExtractor, LLMRateLimitError
 from .pii import PIIMasker, hash_phone, normalize_digits
 from .storage import AgentStore, ConversationRecord
 from .templates import render_template
@@ -78,6 +79,75 @@ ACTION_PREPAID = "switch_payment_mode"
 ACTION_RTO = "mark_rto"
 
 
+MAX_MESSAGE_LENGTH = 1000
+
+_NEGATION_RE = re.compile(
+    r"(?i)\b(?:don'?t|do\s+not|not|never|no|nope|nahi|nahin|mat|na)\b|नहीं|मत|இல்லை|வேண்டாம்"
+)
+_FALLBACK_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _unambiguous_fallback_extract(text: str) -> ExtractionResult | None:
+    """Deterministic fallback when Gemini is unavailable; acts ONLY on unambiguous replies."""
+    if not text or not text.strip():
+        return None
+    if _NEGATION_RE.search(text):
+        return None
+
+    low = text.lower()
+    # Detect days
+    days_found: set[tuple[int | None, str | None]] = set()
+    if re.search(r"\bday\s+after\s+tomorrow\b|\bparso\b", low) or "परसों" in text or "நாளை மறுநாள்" in text:
+        days_found.add((2, None))
+    if re.search(r"\btomorrow\b|\bkal\b", low) or "कल" in text or ("நாளை" in text and "நாளை மறுநாள்" not in text):
+        days_found.add((1, None))
+    if re.search(r"\btoday\b|\baaj\b", low) or "आज" in text or "இன்று" in text:
+        days_found.add((0, None))
+    for wd in _FALLBACK_WEEKDAYS:
+        if re.search(rf"\b{wd}\b", low):
+            days_found.add((None, wd))
+
+    # Detect slots
+    slots_found: set[str] = set()
+    if re.search(r"\bmorning\b|\bsubah\b", low) or "सुबह" in text or "காலை" in text:
+        slots_found.add("morning")
+    if re.search(r"\bafternoon\b|\bdopahar\b|\bdopehar\b", low) or "दोपहर" in text or "மதியம்" in text:
+        slots_found.add("afternoon")
+    if re.search(r"\bevening\b|\bshaam\b|\bsham\b", low) or "शाम" in text or "மாலை" in text:
+        slots_found.add("evening")
+
+    # Ambiguous if two different dates or two different slots appear
+    if len(days_found) > 1 or len(slots_found) > 1:
+        return None
+
+    is_prepaid = bool(
+        re.search(r"\b(?:pay\s+online|prepaid|payment\s+link|upi)\b", low)
+        or "ऑनलाइन भुगतान" in text
+        or "ஆன்லைன்" in text
+    )
+    is_rto = bool(
+        re.search(r"\b(?:cancel|return|rto)\b", low)
+        or "रद्द" in text
+        or "ரத்து" in text
+    )
+
+    if is_prepaid and not is_rto and not days_found and not slots_found:
+        return ExtractionResult(intent="choose_prepaid")
+    if is_rto and not is_prepaid and not days_found and not slots_found:
+        return ExtractionResult(intent="refuse_rto")
+
+    if (days_found or slots_found) and not is_prepaid and not is_rto:
+        day_offset, weekday = next(iter(days_found)) if days_found else (None, None)
+        slot = next(iter(slots_found)) if slots_found else None
+        return ExtractionResult(intent="provide_slot", day_offset=day_offset, weekday=weekday, slot=slot)
+
+    return None
+
+
+class MessageTooLongError(ValueError):
+    """Raised when a customer message exceeds MAX_MESSAGE_LENGTH."""
+
+
 class OptedOutCustomerError(RuntimeError):
     """Raised when attempting to start a conversation with an opted-out customer."""
 
@@ -111,6 +181,7 @@ class ConversationEngine:
         self._maskers: dict[str, PIIMasker] = {}
         self._global_lock = threading.Lock()
         self._conv_locks: dict[str, threading.Lock] = {}
+        self._seen_client_msg_ids: dict[str, set[str]] = {}
 
     def _get_conv_lock(self, conversation_id: str) -> threading.Lock:
         with self._global_lock:
@@ -523,17 +594,38 @@ class ConversationEngine:
         )
         return render_template(conv.language, "closed_politely")
 
-    def handle_message(self, *, conversation_id: str, text: str) -> dict[str, Any]:
+    def handle_message(
+        self,
+        *,
+        conversation_id: str,
+        text: str,
+        client_msg_id: str | None = None,
+    ) -> dict[str, Any]:
         """Process one customer message at a time for a conversation."""
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        if len(text) > MAX_MESSAGE_LENGTH:
+            raise MessageTooLongError(f"Message exceeds {MAX_MESSAGE_LENGTH} characters")
+
         lock = self._get_conv_lock(conversation_id)
         with lock:
+            if client_msg_id:
+                seen = self._seen_client_msg_ids.setdefault(conversation_id, set())
+                if client_msg_id in seen:
+                    return {"messages": [], "duplicate_ignored": True}
+                seen.add(client_msg_id)
+
             conv = self._store.get_conversation(conversation_id)
             if conv is None:
                 raise ConversationNotFoundError(f"Unknown conversation_id: {conversation_id}")
 
             with self._global_lock:
                 api_key = self._api_keys.get(conversation_id)
-            if not api_key and conv.state not in RESOLVED_STATES:
+            if not api_key and conv.started_by == "outreach":
+                env_key = os.environ.get("TMS_API_KEY", "").strip()
+                if env_key:
+                    api_key = env_key
+            if not api_key and conv.state not in RESOLVED_STATES and not conv.human_takeover:
                 raise MissingSessionKeyError(f"No in-memory TMS API key for conversation {conversation_id}")
 
             # Update sticky language only on clear signal (never on bare ok/STOP/loanwords)
@@ -553,6 +645,10 @@ class ConversationEngine:
                 {"state": conv.state, "language": lang},
                 conversation_id=conversation_id,
             )
+
+            # When ops has taken over, bot stays silent and writes nothing to TMS
+            if conv.human_takeover:
+                return {"messages": []}
 
             # Resolved states: never create a duplicate write
             if conv.state == STATE_CONFIRMED:
@@ -772,58 +868,41 @@ class ConversationEngine:
                     proposed_date=conv.proposed_date,
                     proposed_slot=conv.proposed_slot,
                 )
-            except LLMRateLimitError:
-                self._store.add_shipment_event(
-                    conv.awb,
-                    "llm_rate_limit_error",
-                    {"state": conv.state},
-                    conversation_id=conversation_id,
-                )
-                prior_failures = sum(
-                    1
-                    for e in self._store.get_shipment_timeline(conv.awb)
-                    if e.conversation_id == conversation_id
-                    and e.event_type in ("llm_rate_limit_error", "llm_extraction_failed")
-                )
-                if prior_failures >= 2:
-                    self._store.update_conversation(conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+            except (LLMRateLimitError, LLMExtractionError) as llm_exc:
+                fallback = _unambiguous_fallback_extract(text)
+                if fallback is not None:
+                    extracted = fallback
+                else:
+                    event_name = (
+                        "llm_rate_limit_error"
+                        if isinstance(llm_exc, LLMRateLimitError)
+                        else "llm_extraction_failed"
+                    )
                     self._store.add_shipment_event(
                         conv.awb,
-                        "flagged_for_ops",
-                        {"reason": "repeated_llm_failure"},
+                        event_name,
+                        {"state": conv.state},
                         conversation_id=conversation_id,
                     )
-                    reply = render_template(lang, "unknown_ops")
-                else:
-                    reply = render_template(lang, "llm_error")
-                self._store.add_message(conversation_id, "assistant", reply)
-                return {"messages": [{"text": reply}]}
-            except LLMExtractionError:
-                self._store.add_shipment_event(
-                    conv.awb,
-                    "llm_extraction_failed",
-                    {"state": conv.state},
-                    conversation_id=conversation_id,
-                )
-                prior_failures = sum(
-                    1
-                    for e in self._store.get_shipment_timeline(conv.awb)
-                    if e.conversation_id == conversation_id
-                    and e.event_type in ("llm_rate_limit_error", "llm_extraction_failed")
-                )
-                if prior_failures >= 2:
-                    self._store.update_conversation(conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
-                    self._store.add_shipment_event(
-                        conv.awb,
-                        "flagged_for_ops",
-                        {"reason": "repeated_llm_failure"},
-                        conversation_id=conversation_id,
+                    prior_failures = sum(
+                        1
+                        for e in self._store.get_shipment_timeline(conv.awb)
+                        if e.conversation_id == conversation_id
+                        and e.event_type in ("llm_rate_limit_error", "llm_extraction_failed")
                     )
-                    reply = render_template(lang, "unknown_ops")
-                else:
-                    reply = render_template(lang, "llm_error")
-                self._store.add_message(conversation_id, "assistant", reply)
-                return {"messages": [{"text": reply}]}
+                    if prior_failures >= 2:
+                        self._store.update_conversation(conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+                        self._store.add_shipment_event(
+                            conv.awb,
+                            "flagged_for_ops",
+                            {"reason": "repeated_llm_failure"},
+                            conversation_id=conversation_id,
+                        )
+                        reply = render_template(lang, "unknown_ops")
+                    else:
+                        reply = render_template(lang, "llm_error")
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
 
             if extracted.intent == "abuse":
                 reply = self._close_politely(conv)
