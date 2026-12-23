@@ -358,6 +358,8 @@ class NDRAgentTests(unittest.TestCase):
                 self._idx = 0
 
             def execute(self, sql, params=()):
+                if "ADD COLUMN IF NOT EXISTS" in sql:
+                    return
                 s = sql.replace("%s", "?").replace("FOR UPDATE", "")
                 s = s.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
                 s = s.replace("BOOLEAN NOT NULL DEFAULT FALSE", "INTEGER NOT NULL DEFAULT 0")

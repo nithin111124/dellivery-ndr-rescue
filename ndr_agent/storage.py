@@ -25,13 +25,21 @@ class ConversationRecord:
     attempt_no: int
     phone_hash: str
     state: str
-    proposed_date: str | None
-    proposed_slot: str | None
-    idempotency_key: str | None
-    action_fingerprint: str | None
-    needs_ops: bool
-    created_at: str
-    updated_at: str
+    reason_code: str = "CUSTOMER_NOT_REACHABLE"
+    pending_action: str | None = None
+    proposed_date: str | None = None
+    proposed_slot: str | None = None
+    proposed_line1: str | None = None
+    proposed_landmark: str | None = None
+    proposed_city: str | None = None
+    proposed_pincode: str | None = None
+    proposed_rto_reason: str | None = None
+    ndr_city: str | None = None
+    idempotency_key: str | None = None
+    action_fingerprint: str | None = None
+    needs_ops: bool = False
+    created_at: str = ""
+    updated_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,9 @@ class AgentStore(Protocol):
         attempt_no: int,
         phone_hash: str,
         state: str,
+        reason_code: str = "CUSTOMER_NOT_REACHABLE",
+        ndr_city: str | None = None,
+        pending_action: str | None = None,
     ) -> ConversationRecord: ...
     def get_conversation(self, conversation_id: str) -> ConversationRecord | None: ...
     def update_conversation(
@@ -63,8 +74,14 @@ class AgentStore(Protocol):
         conversation_id: str,
         *,
         state: str | None = None,
+        pending_action: str | None = None,
         proposed_date: str | None = None,
         proposed_slot: str | None = None,
+        proposed_line1: str | None = None,
+        proposed_landmark: str | None = None,
+        proposed_city: str | None = None,
+        proposed_pincode: str | None = None,
+        proposed_rto_reason: str | None = None,
         idempotency_key: str | None = None,
         action_fingerprint: str | None = None,
         needs_ops: bool | None = None,
@@ -92,18 +109,26 @@ CREATE TABLE IF NOT EXISTS opted_out_phones (
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
-    conversation_id    TEXT PRIMARY KEY,
-    awb                TEXT NOT NULL,
-    attempt_no         INTEGER NOT NULL,
-    phone_hash         TEXT NOT NULL,
-    state              TEXT NOT NULL,
-    proposed_date      TEXT,
-    proposed_slot      TEXT,
-    idempotency_key    TEXT,
-    action_fingerprint TEXT,
-    needs_ops          INTEGER NOT NULL DEFAULT 0,
-    created_at         TEXT NOT NULL,
-    updated_at         TEXT NOT NULL
+    conversation_id     TEXT PRIMARY KEY,
+    awb                 TEXT NOT NULL,
+    attempt_no          INTEGER NOT NULL,
+    phone_hash          TEXT NOT NULL,
+    state               TEXT NOT NULL,
+    reason_code         TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE',
+    pending_action      TEXT,
+    proposed_date       TEXT,
+    proposed_slot       TEXT,
+    proposed_line1      TEXT,
+    proposed_landmark   TEXT,
+    proposed_city       TEXT,
+    proposed_pincode    TEXT,
+    proposed_rto_reason TEXT,
+    ndr_city            TEXT,
+    idempotency_key     TEXT,
+    action_fingerprint  TEXT,
+    needs_ops           INTEGER NOT NULL DEFAULT 0,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -135,18 +160,26 @@ CREATE TABLE IF NOT EXISTS opted_out_phones (
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
-    conversation_id    TEXT PRIMARY KEY,
-    awb                TEXT NOT NULL,
-    attempt_no         INTEGER NOT NULL,
-    phone_hash         TEXT NOT NULL,
-    state              TEXT NOT NULL,
-    proposed_date      TEXT,
-    proposed_slot      TEXT,
-    idempotency_key    TEXT,
-    action_fingerprint TEXT,
-    needs_ops          BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at         TEXT NOT NULL,
-    updated_at         TEXT NOT NULL
+    conversation_id     TEXT PRIMARY KEY,
+    awb                 TEXT NOT NULL,
+    attempt_no          INTEGER NOT NULL,
+    phone_hash          TEXT NOT NULL,
+    state               TEXT NOT NULL,
+    reason_code         TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE',
+    pending_action      TEXT,
+    proposed_date       TEXT,
+    proposed_slot       TEXT,
+    proposed_line1      TEXT,
+    proposed_landmark   TEXT,
+    proposed_city       TEXT,
+    proposed_pincode    TEXT,
+    proposed_rto_reason TEXT,
+    ndr_city            TEXT,
+    idempotency_key     TEXT,
+    action_fingerprint  TEXT,
+    needs_ops           BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -177,8 +210,16 @@ def _row_to_conv(row: Any) -> ConversationRecord:
         attempt_no=int(row["attempt_no"]),
         phone_hash=row["phone_hash"],
         state=row["state"],
+        reason_code=row["reason_code"],
+        pending_action=row["pending_action"],
         proposed_date=row["proposed_date"],
         proposed_slot=row["proposed_slot"],
+        proposed_line1=row["proposed_line1"],
+        proposed_landmark=row["proposed_landmark"],
+        proposed_city=row["proposed_city"],
+        proposed_pincode=row["proposed_pincode"],
+        proposed_rto_reason=row["proposed_rto_reason"],
+        ndr_city=row["ndr_city"],
         idempotency_key=row["idempotency_key"],
         action_fingerprint=row["action_fingerprint"],
         needs_ops=bool(row["needs_ops"]),
@@ -218,6 +259,19 @@ class SQLiteAgentStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SQLITE_SCHEMA)
+            existing_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(conversations)").fetchall()}
+            for col_name, col_def in (
+                ("reason_code", "TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE'"),
+                ("pending_action", "TEXT"),
+                ("proposed_line1", "TEXT"),
+                ("proposed_landmark", "TEXT"),
+                ("proposed_city", "TEXT"),
+                ("proposed_pincode", "TEXT"),
+                ("proposed_rto_reason", "TEXT"),
+                ("ndr_city", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_def}")
 
     def close(self) -> None:
         with self._lock:
@@ -264,18 +318,33 @@ class SQLiteAgentStore:
         attempt_no: int,
         phone_hash: str,
         state: str,
+        reason_code: str = "CUSTOMER_NOT_REACHABLE",
+        ndr_city: str | None = None,
+        pending_action: str | None = None,
     ) -> ConversationRecord:
         def _tx() -> ConversationRecord:
             now = _utc_now_iso()
             self._conn.execute(
                 """
                 INSERT INTO conversations (
-                    conversation_id, awb, attempt_no, phone_hash, state,
-                    proposed_date, proposed_slot, idempotency_key, action_fingerprint,
-                    needs_ops, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, ?, ?)
+                    conversation_id, awb, attempt_no, phone_hash, state, reason_code,
+                    pending_action, proposed_date, proposed_slot, proposed_line1,
+                    proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
+                    ndr_city, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, 0, ?, ?)
                 """,
-                (conversation_id, awb, int(attempt_no), phone_hash, state, now, now),
+                (
+                    conversation_id,
+                    awb,
+                    int(attempt_no),
+                    phone_hash,
+                    state,
+                    reason_code,
+                    pending_action,
+                    ndr_city,
+                    now,
+                    now,
+                ),
             )
             row = self._conn.execute(
                 "SELECT * FROM conversations WHERE conversation_id = ?",
@@ -298,8 +367,14 @@ class SQLiteAgentStore:
         conversation_id: str,
         *,
         state: str | None = None,
+        pending_action: str | None = None,
         proposed_date: str | None = None,
         proposed_slot: str | None = None,
+        proposed_line1: str | None = None,
+        proposed_landmark: str | None = None,
+        proposed_city: str | None = None,
+        proposed_pincode: str | None = None,
+        proposed_rto_reason: str | None = None,
         idempotency_key: str | None = None,
         action_fingerprint: str | None = None,
         needs_ops: bool | None = None,
@@ -314,8 +389,14 @@ class SQLiteAgentStore:
                 raise KeyError(f"Conversation not found: {conversation_id}")
             cur_rec = _row_to_conv(row)
             new_state = state if state is not None else cur_rec.state
+            new_action = pending_action if pending_action is not None else cur_rec.pending_action
             new_date = None if clear_proposed else (proposed_date if proposed_date is not None else cur_rec.proposed_date)
             new_slot = None if clear_proposed else (proposed_slot if proposed_slot is not None else cur_rec.proposed_slot)
+            new_line1 = None if clear_proposed else (proposed_line1 if proposed_line1 is not None else cur_rec.proposed_line1)
+            new_lm = None if clear_proposed else (proposed_landmark if proposed_landmark is not None else cur_rec.proposed_landmark)
+            new_city = None if clear_proposed else (proposed_city if proposed_city is not None else cur_rec.proposed_city)
+            new_pin = None if clear_proposed else (proposed_pincode if proposed_pincode is not None else cur_rec.proposed_pincode)
+            new_rto = None if clear_proposed else (proposed_rto_reason if proposed_rto_reason is not None else cur_rec.proposed_rto_reason)
             new_idem = idempotency_key if idempotency_key is not None else cur_rec.idempotency_key
             new_fp = action_fingerprint if action_fingerprint is not None else cur_rec.action_fingerprint
             new_ops = int(needs_ops) if needs_ops is not None else int(cur_rec.needs_ops)
@@ -323,11 +404,28 @@ class SQLiteAgentStore:
             self._conn.execute(
                 """
                 UPDATE conversations
-                SET state = ?, proposed_date = ?, proposed_slot = ?,
+                SET state = ?, pending_action = ?, proposed_date = ?, proposed_slot = ?,
+                    proposed_line1 = ?, proposed_landmark = ?, proposed_city = ?,
+                    proposed_pincode = ?, proposed_rto_reason = ?,
                     idempotency_key = ?, action_fingerprint = ?, needs_ops = ?, updated_at = ?
                 WHERE conversation_id = ?
                 """,
-                (new_state, new_date, new_slot, new_idem, new_fp, new_ops, now, conversation_id),
+                (
+                    new_state,
+                    new_action,
+                    new_date,
+                    new_slot,
+                    new_line1,
+                    new_lm,
+                    new_city,
+                    new_pin,
+                    new_rto,
+                    new_idem,
+                    new_fp,
+                    new_ops,
+                    now,
+                    conversation_id,
+                ),
             )
             updated = self._conn.execute(
                 "SELECT * FROM conversations WHERE conversation_id = ?",
@@ -408,6 +506,17 @@ class PostgresAgentStore:
                 s = stmt.strip()
                 if s:
                     cur.execute(s)
+            for col_name, col_def in (
+                ("reason_code", "TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE'"),
+                ("pending_action", "TEXT"),
+                ("proposed_line1", "TEXT"),
+                ("proposed_landmark", "TEXT"),
+                ("proposed_city", "TEXT"),
+                ("proposed_pincode", "TEXT"),
+                ("proposed_rto_reason", "TEXT"),
+                ("ndr_city", "TEXT"),
+            ):
+                cur.execute(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
             self._conn.commit()
 
     def close(self) -> None:
@@ -453,18 +562,33 @@ class PostgresAgentStore:
         attempt_no: int,
         phone_hash: str,
         state: str,
+        reason_code: str = "CUSTOMER_NOT_REACHABLE",
+        ndr_city: str | None = None,
+        pending_action: str | None = None,
     ) -> ConversationRecord:
         def _tx(cur) -> ConversationRecord:
             now = _utc_now_iso()
             cur.execute(
                 """
                 INSERT INTO conversations (
-                    conversation_id, awb, attempt_no, phone_hash, state,
-                    proposed_date, proposed_slot, idempotency_key, action_fingerprint,
-                    needs_ops, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, FALSE, %s, %s)
+                    conversation_id, awb, attempt_no, phone_hash, state, reason_code,
+                    pending_action, proposed_date, proposed_slot, proposed_line1,
+                    proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
+                    ndr_city, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, NULL, NULL, FALSE, %s, %s)
                 """,
-                (conversation_id, awb, int(attempt_no), phone_hash, state, now, now),
+                (
+                    conversation_id,
+                    awb,
+                    int(attempt_no),
+                    phone_hash,
+                    state,
+                    reason_code,
+                    pending_action,
+                    ndr_city,
+                    now,
+                    now,
+                ),
             )
             cur.execute("SELECT * FROM conversations WHERE conversation_id = %s", (conversation_id,))
             return _row_to_conv(cur.fetchone())
@@ -483,8 +607,14 @@ class PostgresAgentStore:
         conversation_id: str,
         *,
         state: str | None = None,
+        pending_action: str | None = None,
         proposed_date: str | None = None,
         proposed_slot: str | None = None,
+        proposed_line1: str | None = None,
+        proposed_landmark: str | None = None,
+        proposed_city: str | None = None,
+        proposed_pincode: str | None = None,
+        proposed_rto_reason: str | None = None,
         idempotency_key: str | None = None,
         action_fingerprint: str | None = None,
         needs_ops: bool | None = None,
@@ -500,8 +630,14 @@ class PostgresAgentStore:
                 raise KeyError(f"Conversation not found: {conversation_id}")
             cur_rec = _row_to_conv(row)
             new_state = state if state is not None else cur_rec.state
+            new_action = pending_action if pending_action is not None else cur_rec.pending_action
             new_date = None if clear_proposed else (proposed_date if proposed_date is not None else cur_rec.proposed_date)
             new_slot = None if clear_proposed else (proposed_slot if proposed_slot is not None else cur_rec.proposed_slot)
+            new_line1 = None if clear_proposed else (proposed_line1 if proposed_line1 is not None else cur_rec.proposed_line1)
+            new_lm = None if clear_proposed else (proposed_landmark if proposed_landmark is not None else cur_rec.proposed_landmark)
+            new_city = None if clear_proposed else (proposed_city if proposed_city is not None else cur_rec.proposed_city)
+            new_pin = None if clear_proposed else (proposed_pincode if proposed_pincode is not None else cur_rec.proposed_pincode)
+            new_rto = None if clear_proposed else (proposed_rto_reason if proposed_rto_reason is not None else cur_rec.proposed_rto_reason)
             new_idem = idempotency_key if idempotency_key is not None else cur_rec.idempotency_key
             new_fp = action_fingerprint if action_fingerprint is not None else cur_rec.action_fingerprint
             new_ops = bool(needs_ops) if needs_ops is not None else bool(cur_rec.needs_ops)
@@ -509,11 +645,28 @@ class PostgresAgentStore:
             cur.execute(
                 """
                 UPDATE conversations
-                SET state = %s, proposed_date = %s, proposed_slot = %s,
+                SET state = %s, pending_action = %s, proposed_date = %s, proposed_slot = %s,
+                    proposed_line1 = %s, proposed_landmark = %s, proposed_city = %s,
+                    proposed_pincode = %s, proposed_rto_reason = %s,
                     idempotency_key = %s, action_fingerprint = %s, needs_ops = %s, updated_at = %s
                 WHERE conversation_id = %s
                 """,
-                (new_state, new_date, new_slot, new_idem, new_fp, new_ops, now, conversation_id),
+                (
+                    new_state,
+                    new_action,
+                    new_date,
+                    new_slot,
+                    new_line1,
+                    new_lm,
+                    new_city,
+                    new_pin,
+                    new_rto,
+                    new_idem,
+                    new_fp,
+                    new_ops,
+                    now,
+                    conversation_id,
+                ),
             )
             cur.execute("SELECT * FROM conversations WHERE conversation_id = %s", (conversation_id,))
             return _row_to_conv(cur.fetchone())

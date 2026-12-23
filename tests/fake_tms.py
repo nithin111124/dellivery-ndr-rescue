@@ -57,8 +57,8 @@ class FakeTMSServer:
         ]
         self.forced_next_page_cycle: dict[int, int] = {}
         self.pincodes: dict[str, dict[str, Any]] = {
-            "560001": {"pincode": "560001", "serviceable": True, "city": "Bengaluru"},
-            "999999": {"pincode": "999999", "serviceable": False, "city": "Nowhere"},
+            "560001": {"pincode": "560001", "valid": True, "serviceable": True, "city": "Bengaluru"},
+            "999999": {"pincode": "999999", "valid": True, "serviceable": False, "city": "Nowhere"},
         }
         self.shipments: dict[str, dict[str, Any]] = {}
         self.webhooks: list[dict[str, Any]] = []
@@ -229,7 +229,7 @@ class FakeTMSServer:
                     with parent._lock:
                         info = parent.pincodes.get(
                             pin,
-                            {"pincode": pin, "serviceable": True, "city": "Unknown"},
+                            {"pincode": pin, "valid": True, "serviceable": True, "city": "Unknown"},
                         )
                     self._send_json(200, info)
                     return

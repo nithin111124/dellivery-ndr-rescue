@@ -86,4 +86,5 @@ class PIIMasker:
             if nm:
                 masked = re.sub(rf"\b{re.escape(nm)}\b", "[NAME]", masked, flags=re.IGNORECASE)
 
+        masked = _PINCODE_RE.sub("[PINCODE]", masked)
         return masked

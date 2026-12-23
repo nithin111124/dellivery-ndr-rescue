@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import time
 from typing import Any, Protocol
 
 import httpx
@@ -41,18 +42,23 @@ class LLMExtractor(Protocol):
         ...
 
 
-_SYSTEM_PROMPT = """You extract structured fields from a customer's English message about rescheduling a failed parcel delivery.
+_SYSTEM_PROMPT = """You extract structured fields from a customer's English message about a failed parcel delivery.
 Return ONLY a JSON object with these exact keys:
-- "intent": one of "provide_slot", "confirm_yes", "change_or_condition", "refuse", "question", "off_topic"
+- "intent": one of "provide_slot", "confirm_yes", "change_or_condition", "choose_prepaid", "refuse_rto", "provide_address", "abuse", "discount_request", "off_topic", "question"
 - "day_offset": integer (0 for today, 1 for tomorrow, 2 for day after tomorrow, etc.) or null
 - "weekday": lowercase weekday name ("monday".."sunday") or null
 - "slot": one of "morning", "afternoon", "evening", or null
-- "has_condition": boolean (true if the customer says "yes" with a condition or change like "yes but Friday" or "yes in the evening")
+- "has_condition": boolean (true if the customer says "yes" with a condition or change like "yes but Friday")
 
 Rules:
 - Never compute calendar dates; only output day_offset or weekday.
-- If the customer says "yes but Friday", intent MUST be "change_or_condition", has_condition=true, weekday="friday".
-- Only output intent="confirm_yes" with has_condition=false when it is an unconditional confirmation.
+- Clear unconditional confirmations ("yes", "yes, correct", "confirmed", "ok yes", "sure") MUST be intent="confirm_yes" and has_condition=false.
+- Conditional confirmations or changes ("yes but Friday", "yes in the evening") MUST be intent="change_or_condition" and has_condition=true.
+- Requests to pay online / UPI / card / payment link MUST be intent="choose_prepaid".
+- Refusals / "never ordered" / "cancel it" / "return it" MUST be intent="refuse_rto".
+- Requests for a discount, refund, cashback, or free delivery MUST be intent="discount_request".
+- Hostile insults or profanity MUST be intent="abuse".
+- Unrelated questions (sports, weather, jokes, etc.) MUST be intent="off_topic".
 """
 
 
@@ -62,9 +68,13 @@ def _parse_extraction_payload(raw: dict[str, Any]) -> ExtractionResult:
         "provide_slot",
         "confirm_yes",
         "change_or_condition",
-        "refuse",
-        "question",
+        "choose_prepaid",
+        "refuse_rto",
+        "provide_address",
+        "abuse",
+        "discount_request",
         "off_topic",
+        "question",
     }
     if intent not in valid_intents:
         intent = "question"
@@ -106,6 +116,7 @@ class GeminiExtractor:
         *,
         model: str | None = None,
         timeout: float = 10.0,
+        max_retries: int = 2,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         key = (
@@ -116,6 +127,7 @@ class GeminiExtractor:
         self._api_key = key.strip()
         self._model = (model or os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
         self._timeout = float(timeout)
+        self._max_retries = int(max_retries)
         self._http = httpx.Client(timeout=self._timeout, transport=transport)
 
     def close(self) -> None:
@@ -153,20 +165,31 @@ class GeminiExtractor:
                 "responseMimeType": "application/json",
             },
         }
-        try:
-            resp = self._http.post(
-                url,
-                params={"key": self._api_key},
-                json=payload,
-            )
-            resp.raise_for_status()
-            body = resp.json()
-            text = body["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
-            if not isinstance(parsed, dict):
-                raise LLMExtractionError("Gemini returned non-object JSON")
-            return _parse_extraction_payload(parsed)
-        except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
-            raise LLMExtractionError(f"Gemini request failed: {type(exc).__name__}") from exc
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise LLMExtractionError(f"Invalid Gemini response format: {type(exc).__name__}") from exc
+        for attempt in range(self._max_retries + 1):
+            try:
+                resp = self._http.post(
+                    url,
+                    params={"key": self._api_key},
+                    json=payload,
+                )
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    if attempt < self._max_retries:
+                        retry_after = resp.headers.get("Retry-After")
+                        delay = float(retry_after) if retry_after and retry_after.isdigit() else (2.0 ** attempt) * 2.0
+                        time.sleep(min(delay, 15.0))
+                        continue
+                resp.raise_for_status()
+                body = resp.json()
+                text = body["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = json.loads(text)
+                if not isinstance(parsed, dict):
+                    raise LLMExtractionError("Gemini returned non-object JSON")
+                return _parse_extraction_payload(parsed)
+            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                if attempt < self._max_retries and not isinstance(exc, httpx.HTTPStatusError):
+                    time.sleep((2.0 ** attempt) * 1.0)
+                    continue
+                raise LLMExtractionError(f"Gemini request failed: {type(exc).__name__}") from exc
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                raise LLMExtractionError(f"Invalid Gemini response format: {type(exc).__name__}") from exc
+        raise LLMExtractionError("Gemini request failed after retries")
