@@ -5,10 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 from .models import WriteRecord, WriteStatus
@@ -350,3 +351,321 @@ class SQLiteIdempotencyStore:
                 (WriteStatus.UNKNOWN.value,),
             ).fetchall()
             return [_row_to_record(row) for row in rows]
+
+
+_PG_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS idempotent_writes (
+    action_fingerprint TEXT PRIMARY KEY,
+    idempotency_key    TEXT NOT NULL UNIQUE,
+    tenant_key         TEXT NOT NULL,
+    awb                TEXT NOT NULL,
+    attempt_no         INTEGER NOT NULL,
+    action_type        TEXT NOT NULL,
+    endpoint           TEXT NOT NULL,
+    request_body_json  TEXT NOT NULL,
+    status             TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFIRMED', 'UNKNOWN', 'FAILED_DEFINITE')),
+    attempts_count     INTEGER NOT NULL DEFAULT 0,
+    http_status        INTEGER,
+    response_json      TEXT,
+    last_error         TEXT,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_idempotent_writes_status ON idempotent_writes(status);
+"""
+
+
+def _connect_postgres(database_url: str):
+    """Connect to Postgres via psycopg (v3) or psycopg2, returning dict-like rows."""
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(database_url, row_factory=dict_row)
+    except ImportError:
+        try:
+            import psycopg2
+            from psycopg2.extras import RealDictCursor
+
+            return psycopg2.connect(database_url, cursor_factory=RealDictCursor)
+        except ImportError as exc:
+            raise RuntimeError(
+                "DATABASE_URL is set to Postgres, but neither 'psycopg' nor 'psycopg2' is installed."
+            ) from exc
+
+
+class PostgresIdempotencyStore:
+    """Thread-safe Postgres store persisting Idempotency-Keys before HTTP writes."""
+
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        connect_fn: Callable[[str], Any] | None = None,
+    ) -> None:
+        self._database_url = database_url
+        self._lock = threading.Lock()
+        self._conn = (connect_fn or _connect_postgres)(database_url)
+        with self._lock:
+            cur = self._conn.cursor()
+            for stmt in _PG_SCHEMA_SQL.strip().split(";"):
+                s = stmt.strip()
+                if s:
+                    cur.execute(s)
+            self._conn.commit()
+
+    @property
+    def db_path(self) -> str:
+        return "postgres"
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _run_tx(self, fn):
+        with self._lock:
+            try:
+                cur = self._conn.cursor()
+                result = fn(cur)
+                self._conn.commit()
+                return result
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def acquire_or_create_write(
+        self,
+        *,
+        tenant_key: str,
+        awb: str,
+        attempt_no: int,
+        action_type: str,
+        endpoint: str,
+        body: dict[str, Any],
+    ) -> WriteRecord:
+        fingerprint, canonical_body = compute_action_fingerprint(
+            tenant_key, awb, attempt_no, action_type, body
+        )
+
+        def _tx(cur) -> WriteRecord:
+            cur.execute(
+                "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s FOR UPDATE",
+                (fingerprint,),
+            )
+            row = cur.fetchone()
+            now = _utc_now_iso()
+            if row is not None:
+                record = _row_to_record(row)
+                if record.status == WriteStatus.UNKNOWN:
+                    cur.execute(
+                        "UPDATE idempotent_writes SET status = %s, updated_at = %s "
+                        "WHERE action_fingerprint = %s",
+                        (WriteStatus.PENDING.value, now, fingerprint),
+                    )
+                    cur.execute(
+                        "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s",
+                        (fingerprint,),
+                    )
+                    return _row_to_record(cur.fetchone())
+                return record
+
+            idem_key = str(uuid.uuid4())
+            cur.execute(
+                """
+                INSERT INTO idempotent_writes (
+                    action_fingerprint, idempotency_key, tenant_key, awb, attempt_no,
+                    action_type, endpoint, request_body_json, status, attempts_count,
+                    http_status, response_json, last_error, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0, NULL, NULL, NULL, %s, %s)
+                ON CONFLICT (action_fingerprint) DO NOTHING
+                """,
+                (
+                    fingerprint,
+                    idem_key,
+                    tenant_key,
+                    awb,
+                    int(attempt_no),
+                    action_type,
+                    endpoint,
+                    canonical_body,
+                    WriteStatus.PENDING.value,
+                    now,
+                    now,
+                ),
+            )
+            cur.execute(
+                "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s",
+                (fingerprint,),
+            )
+            return _row_to_record(cur.fetchone())
+
+        return self._run_tx(_tx)
+
+    def increment_attempt(self, action_fingerprint: str) -> WriteRecord:
+        def _tx(cur) -> WriteRecord:
+            now = _utc_now_iso()
+            cur.execute(
+                """
+                UPDATE idempotent_writes
+                SET attempts_count = attempts_count + 1,
+                    status = %s,
+                    updated_at = %s
+                WHERE action_fingerprint = %s
+                """,
+                (WriteStatus.PENDING.value, now, action_fingerprint),
+            )
+            cur.execute(
+                "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s",
+                (action_fingerprint,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(f"Unknown action_fingerprint: {action_fingerprint}")
+            return _row_to_record(row)
+
+        return self._run_tx(_tx)
+
+    def mark_confirmed(
+        self,
+        action_fingerprint: str,
+        *,
+        http_status: int,
+        response_data: dict[str, Any],
+    ) -> WriteRecord:
+        serialized = json.dumps(response_data, separators=(",", ":"), ensure_ascii=False)
+
+        def _tx(cur) -> WriteRecord:
+            now = _utc_now_iso()
+            cur.execute(
+                """
+                UPDATE idempotent_writes
+                SET status = %s,
+                    http_status = %s,
+                    response_json = %s,
+                    last_error = NULL,
+                    updated_at = %s
+                WHERE action_fingerprint = %s
+                """,
+                (
+                    WriteStatus.CONFIRMED.value,
+                    int(http_status),
+                    serialized,
+                    now,
+                    action_fingerprint,
+                ),
+            )
+            cur.execute(
+                "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s",
+                (action_fingerprint,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(f"Unknown action_fingerprint: {action_fingerprint}")
+            return _row_to_record(row)
+
+        return self._run_tx(_tx)
+
+    def mark_unknown(
+        self,
+        action_fingerprint: str,
+        *,
+        last_error: str,
+        http_status: int | None = None,
+    ) -> WriteRecord:
+        def _tx(cur) -> WriteRecord:
+            now = _utc_now_iso()
+            cur.execute(
+                """
+                UPDATE idempotent_writes
+                SET status = %s,
+                    http_status = COALESCE(%s, http_status),
+                    last_error = %s,
+                    updated_at = %s
+                WHERE action_fingerprint = %s
+                """,
+                (
+                    WriteStatus.UNKNOWN.value,
+                    http_status,
+                    last_error,
+                    now,
+                    action_fingerprint,
+                ),
+            )
+            cur.execute(
+                "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s",
+                (action_fingerprint,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(f"Unknown action_fingerprint: {action_fingerprint}")
+            return _row_to_record(row)
+
+        return self._run_tx(_tx)
+
+    def mark_failed_definite(
+        self,
+        action_fingerprint: str,
+        *,
+        http_status: int,
+        last_error: str,
+    ) -> WriteRecord:
+        def _tx(cur) -> WriteRecord:
+            now = _utc_now_iso()
+            cur.execute(
+                """
+                UPDATE idempotent_writes
+                SET status = %s,
+                    http_status = %s,
+                    last_error = %s,
+                    updated_at = %s
+                WHERE action_fingerprint = %s
+                """,
+                (
+                    WriteStatus.FAILED_DEFINITE.value,
+                    int(http_status),
+                    last_error,
+                    now,
+                    action_fingerprint,
+                ),
+            )
+            cur.execute(
+                "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s",
+                (action_fingerprint,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(f"Unknown action_fingerprint: {action_fingerprint}")
+            return _row_to_record(row)
+
+        return self._run_tx(_tx)
+
+    def get_write_record(self, key_or_fingerprint: str) -> WriteRecord | None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s OR idempotency_key = %s",
+                (key_or_fingerprint, key_or_fingerprint),
+            )
+            row = cur.fetchone()
+            return _row_to_record(row) if row is not None else None
+
+    def list_unknown_writes(self) -> list[WriteRecord]:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT * FROM idempotent_writes WHERE status = %s ORDER BY created_at ASC",
+                (WriteStatus.UNKNOWN.value,),
+            )
+            return [_row_to_record(row) for row in cur.fetchall()]
+
+
+def create_idempotency_store(
+    db_path: str | Path = "dellivery_tms.db",
+    *,
+    database_url: str | None = None,
+) -> SQLiteIdempotencyStore | PostgresIdempotencyStore:
+    """Return PostgresIdempotencyStore when DATABASE_URL is set, else SQLiteIdempotencyStore."""
+    url = database_url if database_url is not None else os.environ.get("DATABASE_URL")
+    if isinstance(url, str) and url.strip():
+        return PostgresIdempotencyStore(url.strip())
+    return SQLiteIdempotencyStore(db_path)

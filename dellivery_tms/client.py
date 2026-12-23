@@ -37,7 +37,7 @@ from .models import (
 )
 from .rate_limiter import RateLimiter, parse_retry_after
 from .security import SecretRegistry, hash_api_key, install_log_redaction
-from .storage import SQLiteIdempotencyStore
+from .storage import PostgresIdempotencyStore, SQLiteIdempotencyStore, create_idempotency_store
 
 logger = logging.getLogger("dellivery_tms.client")
 
@@ -71,6 +71,7 @@ class TMSClient:
         api_key: str | None = None,
         db_path: str | Path = "dellivery_tms.db",
         *,
+        database_url: str | None = None,
         max_rpm: int = 30,
         window_seconds: float = 60.0,
         timeout: float = 10.0,
@@ -106,7 +107,7 @@ class TMSClient:
         self._sleep_fn = sleep_fn or time.sleep
         self._pre_send_hook = pre_send_hook
 
-        self._store = SQLiteIdempotencyStore(db_path)
+        self._store = create_idempotency_store(db_path, database_url=database_url)
         self._limiter = RateLimiter(
             max_rpm=max_rpm,
             window_seconds=window_seconds,
