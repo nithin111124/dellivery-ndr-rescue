@@ -1,0 +1,30 @@
+# Environment variables / secrets
+.env
+.env.*
+
+# Dataset files & sensitive pilot briefs
+*.jsonl
+ndr_events.jsonl
+sample_conversations.jsonl
+client_brief.md
+kickoff_transcript.md
+PILOT_README.md
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# SQLite databases & journals
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Virtual environments & agent metadata
+.venv/
+venv/
+.agents/

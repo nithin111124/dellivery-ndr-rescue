@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dellivery-tms"
+version = "0.1.0"
+description = "Resilient Python client for the Dellivery TMS sandbox pilot API"
+readme = "CLIENT_GUIDE.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28",
+]
+
+[tool.setuptools.packages.find]
+include = ["dellivery_tms*"]
