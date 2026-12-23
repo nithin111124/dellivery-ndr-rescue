@@ -25,6 +25,7 @@ class ConversationRecord:
     attempt_no: int
     phone_hash: str
     state: str
+    language: str = "en"
     reason_code: str = "CUSTOMER_NOT_REACHABLE"
     pending_action: str | None = None
     proposed_date: str | None = None
@@ -65,6 +66,7 @@ class AgentStore(Protocol):
         attempt_no: int,
         phone_hash: str,
         state: str,
+        language: str = "en",
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
@@ -76,6 +78,7 @@ class AgentStore(Protocol):
         conversation_id: str,
         *,
         state: str | None = None,
+        language: str | None = None,
         pending_action: str | None = None,
         proposed_date: str | None = None,
         proposed_slot: str | None = None,
@@ -116,6 +119,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     attempt_no          INTEGER NOT NULL,
     phone_hash          TEXT NOT NULL,
     state               TEXT NOT NULL,
+    language            TEXT NOT NULL DEFAULT 'en',
     reason_code         TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE',
     pending_action      TEXT,
     proposed_date       TEXT,
@@ -168,6 +172,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     attempt_no          INTEGER NOT NULL,
     phone_hash          TEXT NOT NULL,
     state               TEXT NOT NULL,
+    language            TEXT NOT NULL DEFAULT 'en',
     reason_code         TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE',
     pending_action      TEXT,
     proposed_date       TEXT,
@@ -214,6 +219,7 @@ def _row_to_conv(row: Any) -> ConversationRecord:
         attempt_no=int(row["attempt_no"]),
         phone_hash=row["phone_hash"],
         state=row["state"],
+        language=row["language"],
         reason_code=row["reason_code"],
         pending_action=row["pending_action"],
         proposed_date=row["proposed_date"],
@@ -266,6 +272,7 @@ class SQLiteAgentStore:
             self._conn.executescript(_SQLITE_SCHEMA)
             existing_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(conversations)").fetchall()}
             for col_name, col_def in (
+                ("language", "TEXT NOT NULL DEFAULT 'en'"),
                 ("reason_code", "TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE'"),
                 ("pending_action", "TEXT"),
                 ("proposed_line1", "TEXT"),
@@ -324,6 +331,7 @@ class SQLiteAgentStore:
         attempt_no: int,
         phone_hash: str,
         state: str,
+        language: str = "en",
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
@@ -334,11 +342,11 @@ class SQLiteAgentStore:
             self._conn.execute(
                 """
                 INSERT INTO conversations (
-                    conversation_id, awb, attempt_no, phone_hash, state, reason_code,
+                    conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
                     ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -346,6 +354,7 @@ class SQLiteAgentStore:
                     int(attempt_no),
                     phone_hash,
                     state,
+                    language,
                     reason_code,
                     pending_action,
                     ndr_city,
@@ -375,6 +384,7 @@ class SQLiteAgentStore:
         conversation_id: str,
         *,
         state: str | None = None,
+        language: str | None = None,
         pending_action: str | None = None,
         proposed_date: str | None = None,
         proposed_slot: str | None = None,
@@ -397,6 +407,7 @@ class SQLiteAgentStore:
                 raise KeyError(f"Conversation not found: {conversation_id}")
             cur_rec = _row_to_conv(row)
             new_state = state if state is not None else cur_rec.state
+            new_lang = language if language is not None else cur_rec.language
             new_action = pending_action if pending_action is not None else cur_rec.pending_action
             new_date = None if clear_proposed else (proposed_date if proposed_date is not None else cur_rec.proposed_date)
             new_slot = None if clear_proposed else (proposed_slot if proposed_slot is not None else cur_rec.proposed_slot)
@@ -412,7 +423,7 @@ class SQLiteAgentStore:
             self._conn.execute(
                 """
                 UPDATE conversations
-                SET state = ?, pending_action = ?, proposed_date = ?, proposed_slot = ?,
+                SET state = ?, language = ?, pending_action = ?, proposed_date = ?, proposed_slot = ?,
                     proposed_line1 = ?, proposed_landmark = ?, proposed_city = ?,
                     proposed_pincode = ?, proposed_rto_reason = ?,
                     idempotency_key = ?, action_fingerprint = ?, needs_ops = ?, updated_at = ?
@@ -420,6 +431,7 @@ class SQLiteAgentStore:
                 """,
                 (
                     new_state,
+                    new_lang,
                     new_action,
                     new_date,
                     new_slot,
@@ -515,6 +527,7 @@ class PostgresAgentStore:
                 if s:
                     cur.execute(s)
             for col_name, col_def in (
+                ("language", "TEXT NOT NULL DEFAULT 'en'"),
                 ("reason_code", "TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE'"),
                 ("pending_action", "TEXT"),
                 ("proposed_line1", "TEXT"),
@@ -571,6 +584,7 @@ class PostgresAgentStore:
         attempt_no: int,
         phone_hash: str,
         state: str,
+        language: str = "en",
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
@@ -581,11 +595,11 @@ class PostgresAgentStore:
             cur.execute(
                 """
                 INSERT INTO conversations (
-                    conversation_id, awb, attempt_no, phone_hash, state, reason_code,
+                    conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
                     ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, %s, %s)
                 """,
                 (
                     conversation_id,
@@ -593,6 +607,7 @@ class PostgresAgentStore:
                     int(attempt_no),
                     phone_hash,
                     state,
+                    language,
                     reason_code,
                     pending_action,
                     ndr_city,
@@ -618,6 +633,7 @@ class PostgresAgentStore:
         conversation_id: str,
         *,
         state: str | None = None,
+        language: str | None = None,
         pending_action: str | None = None,
         proposed_date: str | None = None,
         proposed_slot: str | None = None,
@@ -641,6 +657,7 @@ class PostgresAgentStore:
                 raise KeyError(f"Conversation not found: {conversation_id}")
             cur_rec = _row_to_conv(row)
             new_state = state if state is not None else cur_rec.state
+            new_lang = language if language is not None else cur_rec.language
             new_action = pending_action if pending_action is not None else cur_rec.pending_action
             new_date = None if clear_proposed else (proposed_date if proposed_date is not None else cur_rec.proposed_date)
             new_slot = None if clear_proposed else (proposed_slot if proposed_slot is not None else cur_rec.proposed_slot)
@@ -656,7 +673,7 @@ class PostgresAgentStore:
             cur.execute(
                 """
                 UPDATE conversations
-                SET state = %s, pending_action = %s, proposed_date = %s, proposed_slot = %s,
+                SET state = %s, language = %s, pending_action = %s, proposed_date = %s, proposed_slot = %s,
                     proposed_line1 = %s, proposed_landmark = %s, proposed_city = %s,
                     proposed_pincode = %s, proposed_rto_reason = %s,
                     idempotency_key = %s, action_fingerprint = %s, needs_ops = %s, updated_at = %s
@@ -664,6 +681,7 @@ class PostgresAgentStore:
                 """,
                 (
                     new_state,
+                    new_lang,
                     new_action,
                     new_date,
                     new_slot,

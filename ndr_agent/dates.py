@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 
+from .templates import render_template
+
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 
 _WEEKDAYS = {
@@ -40,6 +42,7 @@ def resolve_relative_date_ist(
     day_offset: int | None = None,
     weekday: str | None = None,
     now_utc: datetime | None = None,
+    lang: str = "en",
 ) -> tuple[str | None, str | None]:
     """Compute an IST YYYY-MM-DD date from day_offset or weekday, enforcing rules.
 
@@ -55,12 +58,12 @@ def resolve_relative_date_ist(
 
     if day_offset is not None:
         if not isinstance(day_offset, int) or isinstance(day_offset, bool):
-            return None, "Please give a delivery day between today and 3 days from now."
+            return None, render_template(lang, "invalid_date_fmt")
         target = today_ist + timedelta(days=day_offset)
     elif weekday is not None:
         key = weekday.strip().lower()
         if key not in _WEEKDAYS:
-            return None, f"I didn't recognize the day '{weekday}'. Please choose today, tomorrow, or a day within the next 3 days (no Sundays)."
+            return None, render_template(lang, "invalid_date_fmt")
         target_wd = _WEEKDAYS[key]
         delta = (target_wd - today_ist.weekday()) % 7
         target = today_ist + timedelta(days=delta)
@@ -70,13 +73,25 @@ def resolve_relative_date_ist(
     if target.weekday() == 6:
         return (
             None,
-            f"Sorry, we don't deliver on Sundays ({target.isoformat()}). Please pick another day between today ({today_ist.isoformat()}) and {max_date_ist.isoformat()}.",
+            render_template(
+                lang,
+                "invalid_sunday",
+                date=target.isoformat(),
+                today=today_ist.isoformat(),
+                max_date=max_date_ist.isoformat(),
+            ),
         )
 
     if target < today_ist or target > max_date_ist:
         return (
             None,
-            f"Sorry, {target.isoformat()} is outside the allowed window. Please pick a day between today ({today_ist.isoformat()}) and {max_date_ist.isoformat()} (no Sundays).",
+            render_template(
+                lang,
+                "invalid_date_range",
+                date=target.isoformat(),
+                today=today_ist.isoformat(),
+                max_date=max_date_ist.isoformat(),
+            ),
         )
 
     return target.isoformat(), None

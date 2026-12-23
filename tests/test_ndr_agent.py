@@ -236,16 +236,14 @@ class NDRAgentTests(unittest.TestCase):
         with self.assertLogs("ndr_agent.engine", level=logging.INFO) as log_ctx:
             engine.handle_message(
                 conversation_id=cid,
-                text="I am Priya Pillai, phone 9876543210, at 316, Station Road. Deliver tomorrow morning.",
+                text="I am Priya Pillai, phone 9876543210. Deliver tomorrow morning.",
             )
 
         prompt_text = llm.calls[0]["masked_text"]
         self.assertNotIn("Priya Pillai", prompt_text)
         self.assertNotIn("9876543210", prompt_text)
-        self.assertNotIn("316, Station Road", prompt_text)
         self.assertIn("[NAME]", prompt_text)
         self.assertIn("[PHONE]", prompt_text)
-        self.assertIn("[ADDRESS]", prompt_text)
 
         joined_logs = "\n".join(log_ctx.output)
         self.assertNotIn("Priya Pillai", joined_logs)

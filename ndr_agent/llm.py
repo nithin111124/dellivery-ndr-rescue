@@ -17,6 +17,10 @@ class LLMExtractionError(RuntimeError):
     """Raised when the LLM call fails, times out, or returns invalid output."""
 
 
+class LLMRateLimitError(LLMExtractionError):
+    """Raised when the LLM call fails due to quota exhaustion or 429 rate limits."""
+
+
 @dataclass(frozen=True)
 class ExtractionResult:
     """Structured extraction returned by the LLM (no business decisions)."""
@@ -42,23 +46,24 @@ class LLMExtractor(Protocol):
         ...
 
 
-_SYSTEM_PROMPT = """You extract structured fields from a customer's English message about a failed parcel delivery.
+_SYSTEM_PROMPT = """You extract structured fields from a customer's message (English, Hindi Devanagari, Roman Hinglish, or Tamil) about a failed parcel delivery.
 Return ONLY a JSON object with these exact keys:
 - "intent": one of "provide_slot", "confirm_yes", "change_or_condition", "choose_prepaid", "refuse_rto", "provide_address", "abuse", "discount_request", "off_topic", "question"
-- "day_offset": integer (0 for today, 1 for tomorrow, 2 for day after tomorrow, etc.) or null
-- "weekday": lowercase weekday name ("monday".."sunday") or null
-- "slot": one of "morning", "afternoon", "evening", or null
-- "has_condition": boolean (true if the customer says "yes" with a condition or change like "yes but Friday")
+- "day_offset": integer (0 for today/aaj/आज/இன்று, 1 for tomorrow/kal/कल/நாளை, 2 for day after tomorrow/parso/परसों/நாளை மறுநாள், etc.) or null
+- "weekday": lowercase English weekday name ("monday".."sunday") or null
+- "slot": one of "morning" (subah/सुबह/காலை), "afternoon" (dopahar/दोपहर/மதியம்), "evening" (shaam/शाम/மாலை), or null
+- "has_condition": boolean (true if the customer says "yes" with a condition or change like "yes but Friday" or "haan lekin shaam ko")
 
 Rules:
 - Never compute calendar dates; only output day_offset or weekday.
-- Clear unconditional confirmations ("yes", "yes, correct", "confirmed", "ok yes", "sure") MUST be intent="confirm_yes" and has_condition=false.
-- Conditional confirmations or changes ("yes but Friday", "yes in the evening") MUST be intent="change_or_condition" and has_condition=true.
-- Requests to pay online / UPI / card / payment link MUST be intent="choose_prepaid".
-- Refusals / "never ordered" / "cancel it" / "return it" MUST be intent="refuse_rto".
-- Requests for a discount, refund, cashback, or free delivery MUST be intent="discount_request".
-- Hostile insults or profanity MUST be intent="abuse".
-- Unrelated questions (sports, weather, jokes, etc.) MUST be intent="off_topic".
+- In a delivery slot request, "kal" / "कल" means tomorrow (day_offset=1) and "parso" / "परसों" means day after tomorrow (day_offset=2).
+- Clear unconditional confirmations in any language ("yes", "yes, correct", "ok", "sure", "haan", "ji", "theek hai", "sahi hai", "हाँ", "हाँ, सही है", "जी", "ठीक है", "ஆமா", "ஆம்", "சரி") MUST be intent="confirm_yes" and has_condition=false.
+- Anything with a change or "no" ("no", "nahi", "नहीं", "இல்லை", "yes but...", "haan par...", "ஆனால்...") is NOT confirm_yes; use "change_or_condition", "refuse_rto", or "question".
+- Requests to pay online / UPI / card / payment link ("pay online", "online bhugtan", "ऑनलाइन भुगतान", "ஆன்லைன்") MUST be intent="choose_prepaid".
+- Refusals / "never ordered" / "cancel" / "return" ("nahi mangaya", "ऑर्डर नहीं किया", "ஆர்டர் செய்யவில்லை") MUST be intent="refuse_rto".
+- Requests for discount, refund, cashback, or free delivery ("chhoot", "discount", "तल्लूबडी", "தள்ளுபடி") MUST be intent="discount_request".
+- Hostile insults or profanity in any language MUST be intent="abuse".
+- Unrelated questions (cricket, weather, etc.) MUST be intent="off_topic".
 """
 
 
@@ -189,6 +194,8 @@ class GeminiExtractor:
                 if attempt < self._max_retries and not isinstance(exc, httpx.HTTPStatusError):
                     time.sleep((2.0 ** attempt) * 1.0)
                     continue
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    raise LLMRateLimitError("Gemini rate limit / quota exceeded (429)") from exc
                 raise LLMExtractionError(f"Gemini request failed: {type(exc).__name__}") from exc
             except (KeyError, IndexError, TypeError, ValueError) as exc:
                 raise LLMExtractionError(f"Invalid Gemini response format: {type(exc).__name__}") from exc

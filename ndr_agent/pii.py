@@ -5,14 +5,32 @@ from __future__ import annotations
 import hashlib
 import re
 from typing import Iterable
+import unicodedata
 
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?[6-9]\d{9}(?!\d)|(?<!\d)\d{10}(?!\d)")
 _PINCODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")
 
 
+def normalize_digits(text: str) -> str:
+    """Convert Unicode/Indian-script decimal digits (Devanagari, Tamil, etc.) to ASCII 0-9."""
+    if not text:
+        return text
+    out: list[str] = []
+    for ch in text:
+        if ch.isdigit() and not ("0" <= ch <= "9"):
+            try:
+                out.append(str(unicodedata.digit(ch)))
+                continue
+            except ValueError:
+                pass
+        out.append(ch)
+    return "".join(out)
+
+
 def normalize_phone(phone: str) -> str:
-    """Normalize an Indian phone number to its 10-digit form when possible."""
-    digits = re.sub(r"\D", "", phone or "")
+    """Normalize an Indian phone number (including Indian-script digits) to 10 digits."""
+    ascii_phone = normalize_digits(phone or "")
+    digits = re.sub(r"\D", "", ascii_phone)
     if len(digits) > 10 and digits.startswith("91"):
         digits = digits[-10:]
     elif len(digits) > 10 and digits.startswith("0"):
@@ -68,7 +86,7 @@ class PIIMasker:
         self._addresses = sorted(set(self._addresses), key=len, reverse=True)
 
     def mask(self, text: str) -> str:
-        """Replace phone numbers, names, and addresses in text with placeholders."""
+        """Replace phone numbers, names, and addresses in any script with placeholders."""
         if not text:
             return text
         masked = text
@@ -76,7 +94,10 @@ class PIIMasker:
         for ph in self._phones:
             if ph:
                 masked = masked.replace(ph, "[PHONE]")
-        masked = _PHONE_RE.sub("[PHONE]", masked)
+        # Also detect phones written with Indian-script digits
+        norm_digits_text = normalize_digits(masked)
+        if _PHONE_RE.search(norm_digits_text):
+            masked = _PHONE_RE.sub("[PHONE]", norm_digits_text)
 
         for addr in self._addresses:
             if addr:
@@ -84,7 +105,7 @@ class PIIMasker:
 
         for nm in self._names:
             if nm:
-                masked = re.sub(rf"\b{re.escape(nm)}\b", "[NAME]", masked, flags=re.IGNORECASE)
+                masked = re.sub(re.escape(nm), "[NAME]", masked, flags=re.IGNORECASE)
 
-        masked = _PINCODE_RE.sub("[PINCODE]", masked)
+        masked = _PINCODE_RE.sub("[PINCODE]", normalize_digits(masked) if _PINCODE_RE.search(normalize_digits(masked)) else masked)
         return masked

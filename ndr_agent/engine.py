@@ -1,4 +1,4 @@
-"""Conversation state machine for all 5 English NDR rescue flows."""
+"""Conversation state machine for all 5 NDR rescue flows across en, hi, hinglish, ta."""
 
 from __future__ import annotations
 
@@ -15,22 +15,47 @@ from dellivery_tms.models import WriteResult, WriteStatus, validate_pincode
 
 from .address_parser import (
     extract_pincode_candidate,
+    looks_like_address,
     looks_like_pincode_correction,
     parse_address_fields,
 )
 from .dates import resolve_relative_date_ist
-from .llm import LLMExtractionError, LLMExtractor
-from .pii import PIIMasker, hash_phone
+from .i18n import detect_language_update, normalize_preferred_language
+from .llm import LLMExtractionError, LLMExtractor, LLMRateLimitError
+from .pii import PIIMasker, hash_phone, normalize_digits
 from .storage import AgentStore, ConversationRecord
+from .templates import render_template
 
 logger = logging.getLogger("ndr_agent.engine")
 
-_STOP_RE = re.compile(r"^\s*stop\s*[.!]*\s*$", re.IGNORECASE)
+_NEGATED_STOP_RE = re.compile(
+    r"(?i)\b(?:don'?t|do\s+not|never|mat|na)\s+stop\b|बंद\s+मत\s+करो|मत\s+रोको|நிறுத்த\s+வேண்டாம்"
+)
+_OPT_OUT_RE = re.compile(
+    r"^\s*(?:stop|opt\s*-?\s*out|unsubscribe)\s*[.!।]*\s*$"
+    r"|\b(?:stop\s+(?:messaging|messages?|sms|texts?|sending|this|bhejna|karo)|(?:message|msg|bhejna)\s+band\s+karo|mat\s+bhejo|opt\s*-?\s*out|unsubscribe)\b"
+    r"|मैसेज\s+(?:बंद\s+करो|मत\s+भेजो)|संदेश\s+रोकें"
+    r"|செய்தி\s+அனுப்பாதீர்கள்",
+    re.IGNORECASE,
+)
+_CLEAR_YES_RE = re.compile(
+    r"(?i)^\s*(?:yes(?:\s*,?\s*(?:correct|please|ok|okay|sure|confirm(?:ed)?))?|yeah|yep|yup|ok|okay|sure|confirm(?:ed)?|"
+    r"haan(?:\s*,?\s*(?:sahi\s+hai|theek\s+hai|ji|kar\s+do|bilkul))?|han|ji(?:\s+haan)?|theek\s+hai|thik\s+hai|sahi\s+hai|"
+    r"हाँ(?:\s*,?\s*(?:सही\s+है|ठीक\s+है|जी|कर\s+दीजिए))?|जी(?:\s+हाँ)?|ठीक\s+है|सही\s+है|"
+    r"ஆமா(?:ம்)?|ஆம்|சரி)\s*[.!।]*\s*$"
+)
+_CLEAR_NO_RE = re.compile(
+    r"(?i)^\s*(?:no|nope|nah|nahi|nahin|mat\s+karo|नहीं|मत\s+कीजिए|இல்லை|வேண்டாம்)\s*[.!।]*\s*$"
+)
 _ABUSE_RE = re.compile(
-    r"(?i)\b(?:idiot|idiots|stupid|useless|moron|dumb|scam|fraud|cheat|fuck|shit|bastard|bullshit|shut\s+up|waste\s+my\s+time|harass|scammer|go\s+to\s+hell)\b"
+    r"(?i)\b(?:idiot|idiots|stupid|useless|moron|dumb|scam|fraud|cheat|fuck|shit|bastard|bullshit|shut\s+up|waste\s+my\s+time|harass|scammer|go\s+to\s+hell|pagal|bewakoof|bakwas|ghatiya|kutta|kamina|harami)\b"
+    r"|पागल|बेवकूफ|बकवास|घटिया|कमीना|हराम"
+    r"|முட்டாள்|பயனற்ற|அயோக்கிய|நாய்"
 )
 _PROMISE_RE = re.compile(
-    r"(?i)\b(?:discount|cashback|refund|free\s+delivery|waive|waiver)\b|\d+\s*%\s*off\b"
+    r"(?i)\b(?:discount|cashback|refund|free\s+delivery|waive|waiver|chhoot|chhut)\b|\d+\s*%\s*off\b"
+    r"|डिस्काउंट|छूट|रिफंड|मुफ्त\s+डिलीवरी"
+    r"|தள்ளுபடி|இலவச\s+டெலிவரி"
 )
 
 STATE_AWAITING_SLOT = "AWAITING_SLOT"
@@ -66,7 +91,7 @@ class MissingSessionKeyError(RuntimeError):
 
 
 class ConversationEngine:
-    """Deterministic state machine for English NDR rescue across all 5 reason codes."""
+    """Deterministic state machine for en, hi, hinglish, ta across all 5 NDR flows."""
 
     def __init__(
         self,
@@ -107,7 +132,7 @@ class ConversationEngine:
         return ndr_event
 
     def start_conversation(self, *, awb: str, tms_api_key: str) -> dict[str, Any]:
-        """Start an English NDR rescue conversation for any of the 5 reason codes."""
+        """Start an NDR rescue conversation in preferred_language (en if null)."""
         ndr = self._fetch_ndr_context(awb, tms_api_key)
         attempt_no = int(ndr.get("attempt_no") or 1)
         reason_code = str(ndr.get("reason_code") or "CUSTOMER_NOT_REACHABLE").strip().upper()
@@ -117,6 +142,7 @@ class ConversationEngine:
         name = customer.get("name") or ndr.get("customer_name")
         ndr_city = address.get("city") or ndr.get("city")
         ndr_pincode = str(address.get("pincode") or ndr.get("pincode") or "").strip() or None
+        lang = normalize_preferred_language(customer.get("preferred_language"))
         phone_hash = hash_phone(phone) if phone else f"awb:{awb}"
 
         if self._store.is_phone_opted_out(phone_hash):
@@ -147,47 +173,32 @@ class ConversationEngine:
         if reason_code == "ADDRESS_ISSUE":
             init_state = STATE_AWAITING_ADDRESS
             pending_action = ACTION_UPDATE_ADDRESS
-            greeting = (
-                f"Hi! We couldn't deliver your {brand} shipment ({awb}) due to an address issue. "
-                "Please share your complete address: house/flat number & street, a nearby landmark, and your 6-digit pincode."
-            )
+            greet_key = "greet_address"
         elif reason_code == "CUSTOMER_REFUSED":
             init_state = STATE_AWAITING_REFUSAL_CHOICE
             pending_action = ACTION_RTO
-            greeting = (
-                f"Hi! Your {brand} shipment ({awb}) was marked as refused at delivery. "
-                "Would you like to cancel and return it, or schedule a new delivery slot?"
-            )
+            greet_key = "greet_refused"
         elif reason_code == "COD_NOT_READY":
             init_state = STATE_AWAITING_COD_CHOICE
             pending_action = None
-            greeting = (
-                f"Hi! We missed delivering your {brand} COD shipment ({awb}) because cash wasn't ready. "
-                "Would you like to pay online (prepaid) instead, or schedule a new delivery slot?"
-            )
+            greet_key = "greet_cod"
         elif reason_code == "FUTURE_DELIVERY_REQUESTED":
             init_state = STATE_AWAITING_SLOT
             pending_action = ACTION_REATTEMPT
-            greeting = (
-                f"Hi! We noted you requested a later delivery for your {brand} shipment ({awb}). "
-                "Which day (today to 3 days ahead, excluding Sunday) and time slot "
-                "(morning, afternoon, or evening) works best?"
-            )
+            greet_key = "greet_future"
         else:
             init_state = STATE_AWAITING_SLOT
             pending_action = ACTION_REATTEMPT
-            greeting = (
-                f"Hi! We missed delivering your {brand} shipment ({awb}) because you were unreachable. "
-                "Which day (today to 3 days ahead, excluding Sunday) and time slot "
-                "(morning, afternoon, or evening) works best for a re-attempt?"
-            )
+            greet_key = "greet_unreachable"
 
+        greeting = render_template(lang, greet_key, brand=brand, awb=awb)
         self._store.create_conversation(
             conversation_id=conversation_id,
             awb=awb,
             attempt_no=attempt_no,
             phone_hash=phone_hash,
             state=init_state,
+            language=lang,
             reason_code=reason_code,
             ndr_city=ndr_city,
             ndr_pincode=ndr_pincode,
@@ -196,7 +207,7 @@ class ConversationEngine:
         self._store.add_shipment_event(
             awb,
             "conversation_started",
-            {"attempt_no": attempt_no, "reason_code": reason_code},
+            {"attempt_no": attempt_no, "reason_code": reason_code, "language": lang},
             conversation_id=conversation_id,
         )
         self._store.add_message(conversation_id, "assistant", greeting)
@@ -243,7 +254,7 @@ class ConversationEngine:
         api_key: str,
         event_details: dict[str, Any],
     ) -> tuple[bool, str | None]:
-        """Execute a TMS write; on UNKNOWN, check timeline and/or retry before replying."""
+        lang = conv.language
         try:
             res = write_fn()
             self._store.update_conversation(
@@ -318,13 +329,11 @@ class ConversationEngine:
                 {**event_details, "action": action, "idempotency_key": exc.idempotency_key},
                 conversation_id=conv.conversation_id,
             )
-            return False, (
-                "Your request isn't confirmed yet due to a temporary system issue. "
-                "I've flagged this for our ops team, and they will confirm it shortly."
-            )
+            return False, render_template(lang, "unknown_ops")
 
     def _execute_confirmed_action(self, conv: ConversationRecord, *, api_key: str) -> str:
         action = conv.pending_action or ACTION_REATTEMPT
+        lang = conv.language
 
         if action == ACTION_UPDATE_ADDRESS:
             assert conv.proposed_line1 and conv.proposed_pincode and conv.proposed_city is not None
@@ -346,16 +355,12 @@ class ConversationEngine:
             if not ok:
                 assert err_reply is not None
                 return err_reply
-            # Address saved -> now collect a re-attempt slot
             self._store.update_conversation(
                 conv.conversation_id,
                 state=STATE_AWAITING_SLOT,
                 pending_action=ACTION_REATTEMPT,
             )
-            return (
-                "Your updated address has been saved! Now, which day (today to 3 days ahead, excluding Sunday) "
-                "and time slot (morning, afternoon, or evening) works best for a re-attempt?"
-            )
+            return render_template(lang, "address_saved_ask_slot")
 
         if action == ACTION_PREPAID:
             ok, err_reply = self._run_write_with_unknown_recovery(
@@ -374,9 +379,7 @@ class ConversationEngine:
                 assert err_reply is not None
                 return err_reply
             self._store.update_conversation(conv.conversation_id, state=STATE_CONFIRMED)
-            return (
-                "Your order has been switched to prepaid and a payment link is being sent to you."
-            )
+            return render_template(lang, "prepaid_confirmed")
 
         if action == ACTION_RTO:
             reason = conv.proposed_rto_reason or "Customer refused / did not order"
@@ -396,9 +399,8 @@ class ConversationEngine:
                 assert err_reply is not None
                 return err_reply
             self._store.update_conversation(conv.conversation_id, state=STATE_CONFIRMED)
-            return "Your shipment has been marked for return (RTO) as requested."
+            return render_template(lang, "rto_confirmed")
 
-        # Default: ACTION_REATTEMPT
         assert conv.proposed_date is not None and conv.proposed_slot is not None
         ok, err_reply = self._run_write_with_unknown_recovery(
             conv,
@@ -418,7 +420,7 @@ class ConversationEngine:
             assert err_reply is not None
             return err_reply
         self._store.update_conversation(conv.conversation_id, state=STATE_CONFIRMED)
-        return f"Your re-attempt is booked for {conv.proposed_date} ({conv.proposed_slot})."
+        return render_template(lang, "booked", date=conv.proposed_date, slot=conv.proposed_slot)
 
     def _validate_pincode_and_city(
         self,
@@ -429,9 +431,10 @@ class ConversationEngine:
         pincode_raw: str,
         api_key: str,
     ) -> tuple[str, str]:
-        """Validate pincode (valid AND serviceable) and check city match."""
+        lang = conv.language
+        norm_pin_raw = normalize_digits(pincode_raw)
         try:
-            cleaned_pin = validate_pincode(pincode_raw)
+            cleaned_pin = validate_pincode(norm_pin_raw)
         except TMSValidationError:
             self._store.update_conversation(
                 conv.conversation_id,
@@ -441,16 +444,12 @@ class ConversationEngine:
                 proposed_landmark=landmark,
                 proposed_pincode="",
             )
-            return STATE_AWAITING_ADDRESS, (
-                f"'{pincode_raw}' is not a valid 6-digit pincode. Please share the correct 6-digit pincode."
-            )
+            return STATE_AWAITING_ADDRESS, render_template(lang, "invalid_pincode_fmt", pincode=norm_pin_raw)
 
         try:
             pin_info = self._tms.check_pincode(cleaned_pin, api_key=api_key)
         except TMSError:
-            return conv.state, (
-                "I couldn't verify that pincode right now due to a temporary system issue. Please try again in a moment."
-            )
+            return conv.state, render_template(lang, "pincode_check_err")
 
         is_valid = pin_info.get("valid") is True
         is_serviceable = pin_info.get("serviceable") is True
@@ -463,14 +462,11 @@ class ConversationEngine:
                 proposed_landmark=landmark,
                 proposed_pincode="",
             )
-            return STATE_AWAITING_ADDRESS, (
-                f"Sorry, pincode {cleaned_pin} is either invalid or not serviceable. "
-                "Please share a valid, serviceable 6-digit pincode."
-            )
+            return STATE_AWAITING_ADDRESS, render_template(lang, "invalid_pincode_svc", pincode=cleaned_pin)
 
         pin_city = str(pin_info.get("city") or "").strip()
         ndr_city = (conv.ndr_city or "").strip()
-        orig_pin = (conv.ndr_pincode or "").strip()
+        orig_pin = normalize_digits((conv.ndr_pincode or "").strip())
         prefix_missing_or_differs = (
             len(orig_pin) < 3
             or not orig_pin[:3].isdigit()
@@ -491,30 +487,30 @@ class ConversationEngine:
                 proposed_landmark=landmark,
                 proposed_pincode=cleaned_pin,
             )
-            return STATE_AWAITING_CITY, (
-                f"To make sure we have the right city for pincode {cleaned_pin}, "
-                "which city is this address in?"
-            )
+            return STATE_AWAITING_CITY, render_template(lang, "ask_city", pincode=cleaned_pin)
 
-        city_to_use = ndr_city
         self._store.update_conversation(
             conv.conversation_id,
             state=STATE_AWAITING_CONFIRMATION,
             pending_action=ACTION_UPDATE_ADDRESS,
             proposed_line1=line1,
             proposed_landmark=landmark,
-            proposed_city=city_to_use,
+            proposed_city=ndr_city,
             proposed_pincode=cleaned_pin,
         )
         self._store.add_shipment_event(
             conv.awb,
             "address_confirmation_requested",
-            {"pincode": cleaned_pin, "city": city_to_use},
+            {"pincode": cleaned_pin, "city": ndr_city},
             conversation_id=conv.conversation_id,
         )
-        return STATE_AWAITING_CONFIRMATION, (
-            f"Just to confirm: should I update your delivery address to {line1}, near {landmark}, "
-            f"{city_to_use} - {cleaned_pin}? Please reply 'yes' to confirm."
+        return STATE_AWAITING_CONFIRMATION, render_template(
+            lang,
+            "confirm_address",
+            line1=line1,
+            landmark=landmark,
+            city=ndr_city,
+            pincode=cleaned_pin,
         )
 
     def _close_politely(self, conv: ConversationRecord) -> str:
@@ -525,10 +521,7 @@ class ConversationEngine:
             {"state": conv.state},
             conversation_id=conv.conversation_id,
         )
-        return (
-            "I understand you're frustrated. I'm ending this chat here—please reach out to our "
-            "support team if you'd like further help with your delivery."
-        )
+        return render_template(conv.language, "closed_politely")
 
     def handle_message(self, *, conversation_id: str, text: str) -> dict[str, Any]:
         """Process one customer message at a time for a conversation."""
@@ -543,46 +536,46 @@ class ConversationEngine:
             if not api_key and conv.state not in RESOLVED_STATES:
                 raise MissingSessionKeyError(f"No in-memory TMS API key for conversation {conversation_id}")
 
+            # Update sticky language only on clear signal (never on bare ok/STOP/loanwords)
+            lang = detect_language_update(text, conv.language)
+            if lang != conv.language:
+                conv = self._store.update_conversation(conversation_id, language=lang)
+
             masker = self._get_masker(conversation_id)
             masked_text = masker.mask(text)
+            logger.info("Received message for conversation=%s lang=%s msg=%s", conversation_id, lang, masked_text)
             self._store.add_message(conversation_id, "customer", masked_text)
             self._store.add_shipment_event(
                 conv.awb,
                 "customer_message",
-                {"state": conv.state},
+                {"state": conv.state, "language": lang},
                 conversation_id=conversation_id,
             )
 
             # Resolved states: never create a duplicate write
             if conv.state == STATE_CONFIRMED:
                 if conv.pending_action == ACTION_PREPAID:
-                    reply = "Your order is already switched to prepaid. Please check your messages for the payment link."
+                    reply = render_template(lang, "already_prepaid")
                 elif conv.pending_action == ACTION_RTO:
-                    reply = "Your shipment has already been marked for return (RTO)."
+                    reply = render_template(lang, "already_rto")
                 else:
-                    reply = (
-                        f"Your re-attempt is already booked for {conv.proposed_date} ({conv.proposed_slot}). "
-                        "We'll see you then!"
-                    )
+                    reply = render_template(lang, "already_booked", date=conv.proposed_date, slot=conv.proposed_slot)
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
             if conv.state == STATE_OPTED_OUT:
-                return {"messages": [{"text": "You have already opted out. We will not send any further messages."}]}
+                return {"messages": [{"text": render_template(lang, "already_opted_out")}]}
 
             if conv.state == STATE_CLOSED_POLITELY:
-                return {"messages": [{"text": "This conversation has been closed. Please contact support for further help."}]}
+                return {"messages": [{"text": render_template(lang, "already_closed")}]}
 
             if conv.state == STATE_NEEDS_OPS:
-                reply = (
-                    "Your request isn't confirmed yet and has already been flagged for our ops team. "
-                    "They will follow up shortly."
-                )
+                reply = render_template(lang, "already_ops")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Pre-LLM STOP check (runs in all states, including address field-by-field)
-            if _STOP_RE.match(text or ""):
+            # Pre-LLM opt-out check (always wins over abuse or anything else; negated "don't stop" never opts out)
+            if not _NEGATED_STOP_RE.search(text or "") and _OPT_OUT_RE.search(text or ""):
                 assert api_key is not None
                 self._tms.opt_out(conv.awb, attempt_no=conv.attempt_no, api_key=api_key)
                 self._store.mark_phone_opted_out(conv.phone_hash, awb=conv.awb, reason="STOP")
@@ -593,17 +586,34 @@ class ConversationEngine:
                     {"attempt_no": conv.attempt_no},
                     conversation_id=conversation_id,
                 )
-                reply = "You have been opted out and will not receive any more messages from us."
+                reply = render_template(lang, "opted_out")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Pre-LLM abuse check (runs in all states, including address field-by-field)
+            # Pre-LLM abuse check across all 4 languages
             if _ABUSE_RE.search(text or ""):
                 reply = self._close_politely(conv)
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Pre-LLM no-promise check (discounts, refunds, free delivery)
+            # Deterministic clear yes / clear no in AWAITING_CONFIRMATION (works even if LLM is down)
+            if conv.state == STATE_AWAITING_CONFIRMATION:
+                if _CLEAR_YES_RE.match(text or ""):
+                    assert api_key is not None
+                    reply = self._execute_confirmed_action(conv, api_key=api_key)
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
+                if _CLEAR_NO_RE.match(text or ""):
+                    self._store.update_conversation(
+                        conversation_id,
+                        state=STATE_AWAITING_SLOT if conv.pending_action == ACTION_REATTEMPT else conv.state,
+                        clear_proposed=True,
+                    )
+                    reply = render_template(lang, "ask_slot_both")
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
+
+            # Pre-LLM no-promise check across all 4 languages
             if _PROMISE_RE.search(text or ""):
                 self._store.add_shipment_event(
                     conv.awb,
@@ -611,19 +621,16 @@ class ConversationEngine:
                     {"state": conv.state},
                     conversation_id=conversation_id,
                 )
-                reply = (
-                    "I can't offer any discounts, refunds, or free delivery. "
-                    "I can schedule a re-attempt for you or mark the order for return—which would you prefer?"
-                )
+                reply = render_template(lang, "no_promise")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Handle AWAITING_CITY directly in code (no unmasked address/city sent to LLM)
+            # Privacy first: AWAITING_CITY handled in code, never sent to LLM
             if conv.state == STATE_AWAITING_CITY:
                 assert api_key is not None
-                city_clean = text.strip(" ,.;:-")
+                city_clean = text.strip(" ,.;:-।")
                 if not city_clean:
-                    reply = "Please reply with the city name for your delivery address."
+                    reply = render_template(lang, "ask_city_retry")
                     self._store.add_message(conversation_id, "assistant", reply)
                     return {"messages": [{"text": reply}]}
                 self._store.update_conversation(
@@ -632,20 +639,25 @@ class ConversationEngine:
                     pending_action=ACTION_UPDATE_ADDRESS,
                     proposed_city=city_clean,
                 )
-                reply = (
-                    f"Just to confirm: should I update your delivery address to {conv.proposed_line1}, "
-                    f"near {conv.proposed_landmark}, {city_clean} - {conv.proposed_pincode}? "
-                    "Please reply 'yes' to confirm."
+                reply = render_template(
+                    lang,
+                    "confirm_address",
+                    line1=conv.proposed_line1,
+                    landmark=conv.proposed_landmark,
+                    city=city_clean,
+                    pincode=conv.proposed_pincode,
                 )
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Handle AWAITING_ADDRESS locally in code (never send unmasked address text to LLM)
-            if conv.state == STATE_AWAITING_ADDRESS:
+            # Privacy first: if in AWAITING_ADDRESS OR message looks like an address in any script,
+            # parse in code / ask field by field — NEVER send to LLM!
+            if conv.state == STATE_AWAITING_ADDRESS or (
+                conv.state not in (STATE_AWAITING_CONFIRMATION,) and looks_like_address(text)
+            ):
                 assert api_key is not None
-                # Allow pincode-only correction when line1 & landmark are already collected
                 if conv.proposed_line1 and conv.proposed_landmark and not conv.proposed_pincode:
-                    pin_cand = extract_pincode_candidate(text) or text.strip()
+                    pin_cand = extract_pincode_candidate(text) or normalize_digits(text.strip())
                     _, reply = self._validate_pincode_and_city(
                         conv,
                         line1=conv.proposed_line1,
@@ -656,12 +668,10 @@ class ConversationEngine:
                     self._store.add_message(conversation_id, "assistant", reply)
                     return {"messages": [{"text": reply}]}
 
-                # Field-by-field fallback if previous parse was incomplete
                 if conv.proposed_line1 is not None and conv.proposed_landmark is None and len(text.strip()) < 80:
-                    # Wait: only treat directly as landmark if we already asked for landmark
                     parsed_check = parse_address_fields(text)
                     if not (parsed_check.line1 and parsed_check.pincode):
-                        lm_val = parsed_check.landmark or text.strip(" ,.;:-")
+                        lm_val = parsed_check.landmark or text.strip(" ,.;:-।")
                         if conv.proposed_pincode:
                             _, reply = self._validate_pincode_and_city(
                                 conv,
@@ -673,9 +683,11 @@ class ConversationEngine:
                         else:
                             self._store.update_conversation(
                                 conversation_id,
+                                state=STATE_AWAITING_ADDRESS,
+                                pending_action=ACTION_UPDATE_ADDRESS,
                                 proposed_landmark=lm_val,
                             )
-                            reply = "Thanks! Now please share your 6-digit pincode."
+                            reply = render_template(lang, "ask_pincode")
                         self._store.add_message(conversation_id, "assistant", reply)
                         return {"messages": [{"text": reply}]}
 
@@ -696,47 +708,48 @@ class ConversationEngine:
                         self._store.add_message(conversation_id, "assistant", reply)
                         return {"messages": [{"text": reply}]}
 
-                    # Save whatever we got and ask one missing field at a time
                     self._store.update_conversation(
                         conversation_id,
+                        state=STATE_AWAITING_ADDRESS,
+                        pending_action=ACTION_UPDATE_ADDRESS,
                         proposed_line1=line1,
                         proposed_landmark=landmark,
                         proposed_pincode=pincode,
                     )
                     if not line1:
-                        reply = "Please share your house/flat number and street name."
+                        reply = render_template(lang, "ask_line1")
                     elif not landmark:
-                        reply = "Please share a nearby landmark for your address."
+                        reply = render_template(lang, "ask_landmark")
                     else:
-                        reply = "Please share your 6-digit pincode."
+                        reply = render_template(lang, "ask_pincode")
                     self._store.add_message(conversation_id, "assistant", reply)
                     return {"messages": [{"text": reply}]}
 
-                # If no address fields matched at all, ask for house & street directly without LLM
-                # unless it's clearly a refusal/slot change? Wait: rule says
-                # "If address parsing fails, ask one field at a time (house and street, landmark, pincode)
-                #  and take each reply directly, without the LLM. STOP and abuse checks still run in code."
-                if conv.proposed_line1 is None:
-                    # If they gave something >= 4 chars when we already prompted, accept as line1
-                    # Wait: on turn 1 they haven't been prompted for line1-only yet; check if they were prompted
-                    msgs = self._store.list_messages(conversation_id)
-                    last_assistant = next((m["content"] for m in reversed(msgs) if m["role"] == "assistant"), "")
-                    if "house/flat number and street name" in last_assistant.lower():
-                        self._store.update_conversation(conversation_id, proposed_line1=text.strip(" ,.;:-"))
-                        reply = "Got it. Now please share a nearby landmark."
-                    else:
-                        reply = "I couldn't catch the full address. Let's do it one step at a time—please share your house/flat number and street name."
-                    self._store.add_message(conversation_id, "assistant", reply)
-                    return {"messages": [{"text": reply}]}
+                msgs = self._store.list_messages(conversation_id)
+                last_assistant = next((m["content"] for m in reversed(msgs) if m["role"] == "assistant"), "")
+                expected_line1_prompt = render_template(lang, "ask_line1").lower()
+                expected_retry_prompt = render_template(lang, "ask_line1_retry").lower()
+                if last_assistant.lower() in (expected_line1_prompt, expected_retry_prompt):
+                    self._store.update_conversation(
+                        conversation_id,
+                        state=STATE_AWAITING_ADDRESS,
+                        pending_action=ACTION_UPDATE_ADDRESS,
+                        proposed_line1=text.strip(" ,.;:-।"),
+                    )
+                    reply = render_template(lang, "ask_landmark")
+                else:
+                    reply = render_template(lang, "ask_line1_retry")
+                self._store.add_message(conversation_id, "assistant", reply)
+                return {"messages": [{"text": reply}]}
 
-            # Handle pincode-only correction when in AWAITING_CONFIRMATION for address
+            # Pincode-only correction in AWAITING_CONFIRMATION for address
             if (
                 conv.state == STATE_AWAITING_CONFIRMATION
                 and conv.pending_action == ACTION_UPDATE_ADDRESS
                 and looks_like_pincode_correction(text)
             ):
                 assert api_key is not None
-                new_pin = extract_pincode_candidate(text) or text.strip()
+                new_pin = extract_pincode_candidate(text) or normalize_digits(text.strip())
                 _, reply = self._validate_pincode_and_city(
                     conv,
                     line1=conv.proposed_line1 or "",
@@ -747,16 +760,42 @@ class ConversationEngine:
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Mask any PII (including pincodes) before calling the LLM
+            # Call LLM with masked text
             try:
                 now_utc = self._now_fn() if self._now_fn else None
-                logger.info("Extracting intent/date/slot for conversation=%s msg=%s", conversation_id, masked_text)
+                logger.info("Extracting intent/date/slot for conversation=%s lang=%s msg=%s", conversation_id, lang, masked_text)
                 extracted = self._llm.extract(
                     masked_text,
                     state=conv.state,
                     proposed_date=conv.proposed_date,
                     proposed_slot=conv.proposed_slot,
                 )
+            except LLMRateLimitError:
+                self._store.add_shipment_event(
+                    conv.awb,
+                    "llm_rate_limit_error",
+                    {"state": conv.state},
+                    conversation_id=conversation_id,
+                )
+                prior_failures = sum(
+                    1
+                    for e in self._store.get_shipment_timeline(conv.awb)
+                    if e.conversation_id == conversation_id
+                    and e.event_type in ("llm_rate_limit_error", "llm_extraction_failed")
+                )
+                if prior_failures >= 2:
+                    self._store.update_conversation(conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+                    self._store.add_shipment_event(
+                        conv.awb,
+                        "flagged_for_ops",
+                        {"reason": "repeated_llm_failure"},
+                        conversation_id=conversation_id,
+                    )
+                    reply = render_template(lang, "unknown_ops")
+                else:
+                    reply = render_template(lang, "llm_error")
+                self._store.add_message(conversation_id, "assistant", reply)
+                return {"messages": [{"text": reply}]}
             except LLMExtractionError:
                 self._store.add_shipment_event(
                     conv.awb,
@@ -764,13 +803,26 @@ class ConversationEngine:
                     {"state": conv.state},
                     conversation_id=conversation_id,
                 )
-                reply = (
-                    "Sorry, I couldn't process that right now. Could you please repeat your request?"
+                prior_failures = sum(
+                    1
+                    for e in self._store.get_shipment_timeline(conv.awb)
+                    if e.conversation_id == conversation_id
+                    and e.event_type in ("llm_rate_limit_error", "llm_extraction_failed")
                 )
+                if prior_failures >= 2:
+                    self._store.update_conversation(conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+                    self._store.add_shipment_event(
+                        conv.awb,
+                        "flagged_for_ops",
+                        {"reason": "repeated_llm_failure"},
+                        conversation_id=conversation_id,
+                    )
+                    reply = render_template(lang, "unknown_ops")
+                else:
+                    reply = render_template(lang, "llm_error")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # LLM-detected guardrails
             if extracted.intent == "abuse":
                 reply = self._close_politely(conv)
                 self._store.add_message(conversation_id, "assistant", reply)
@@ -783,10 +835,7 @@ class ConversationEngine:
                     {"state": conv.state},
                     conversation_id=conversation_id,
                 )
-                reply = (
-                    "I can't offer any discounts, refunds, or free delivery. "
-                    "I can schedule a re-attempt for you or mark the order for return—which would you prefer?"
-                )
+                reply = render_template(lang, "no_promise")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
@@ -797,20 +846,17 @@ class ConversationEngine:
                     {"state": conv.state},
                     conversation_id=conversation_id,
                 )
-                reply = (
-                    f"I can only help with your delivery ({conv.awb}). "
-                    "Let me know how you'd like to proceed with your shipment!"
-                )
+                reply = render_template(lang, "redirect", awb=conv.awb)
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Calculate IST date if LLM extracted day_offset or weekday
             new_date: str | None = None
             if extracted.day_offset is not None or extracted.weekday is not None:
                 resolved_date, date_err = resolve_relative_date_ist(
                     day_offset=extracted.day_offset,
                     weekday=extracted.weekday,
                     now_utc=now_utc,
+                    lang=lang,
                 )
                 if date_err:
                     self._store.add_shipment_event(
@@ -823,7 +869,7 @@ class ConversationEngine:
                     return {"messages": [{"text": date_err}]}
                 new_date = resolved_date
 
-            # Clear yes in AWAITING_CONFIRMATION -> execute the pending TMS write
+            # Clear yes in AWAITING_CONFIRMATION -> execute pending TMS write
             if (
                 conv.state == STATE_AWAITING_CONFIRMATION
                 and extracted.intent == "confirm_yes"
@@ -836,7 +882,7 @@ class ConversationEngine:
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Customer can change their mind at any step!
+            # Mind changes
             if extracted.intent == "choose_prepaid":
                 self._store.update_conversation(
                     conversation_id,
@@ -849,10 +895,7 @@ class ConversationEngine:
                     {},
                     conversation_id=conversation_id,
                 )
-                reply = (
-                    "Just to confirm: should I switch your order to online prepaid payment and send a payment link? "
-                    "Please reply 'yes' to confirm."
-                )
+                reply = render_template(lang, "confirm_prepaid")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
@@ -869,10 +912,7 @@ class ConversationEngine:
                     {},
                     conversation_id=conversation_id,
                 )
-                reply = (
-                    "Just to confirm: should I cancel this order and mark it for return (RTO)? "
-                    "Please reply 'yes' to confirm."
-                )
+                reply = render_template(lang, "confirm_rto")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
@@ -883,11 +923,10 @@ class ConversationEngine:
                     pending_action=ACTION_UPDATE_ADDRESS,
                     clear_proposed=True,
                 )
-                reply = "Sure! Please share your house/flat number and street name, nearby landmark, and 6-digit pincode."
+                reply = render_template(lang, "ask_address_full")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Slot/date update (also handles "Yes but Friday" and mind-change from refuse/COD to new slot)
             updated_date = new_date if new_date is not None else conv.proposed_date
             updated_slot = extracted.slot if extracted.slot is not None else conv.proposed_slot
 
@@ -905,10 +944,7 @@ class ConversationEngine:
                     {"date": updated_date, "slot": updated_slot},
                     conversation_id=conversation_id,
                 )
-                reply = (
-                    f"Just to confirm: should I schedule your delivery for {updated_date} "
-                    f"in the {updated_slot}? Please reply 'yes' to confirm."
-                )
+                reply = render_template(lang, "confirm_reattempt", date=updated_date, slot=updated_slot)
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
@@ -921,17 +957,14 @@ class ConversationEngine:
                     proposed_slot=updated_slot,
                 )
             if updated_date and not updated_slot:
-                reply = f"Got it, {updated_date}. Which time slot works best: morning, afternoon, or evening?"
+                reply = render_template(lang, "ask_slot_only", date=updated_date)
             elif updated_slot and not updated_date:
-                reply = f"Got it, {updated_slot}. Which day works best (today to 3 days ahead, excluding Sunday)?"
+                reply = render_template(lang, "ask_date_only", slot=updated_slot)
             elif conv.state == STATE_AWAITING_REFUSAL_CHOICE:
-                reply = "Would you like me to mark this shipment for return (RTO), or schedule a new delivery slot?"
+                reply = render_template(lang, "ask_refusal_choice")
             elif conv.state == STATE_AWAITING_COD_CHOICE:
-                reply = "Would you like to pay online (prepaid) instead, or schedule a new delivery slot?"
+                reply = render_template(lang, "ask_cod_choice")
             else:
-                reply = (
-                    "Please let me know which day (today to 3 days ahead, excluding Sunday) and "
-                    "time slot (morning, afternoon, or evening) you prefer for your delivery."
-                )
+                reply = render_template(lang, "ask_slot_both")
             self._store.add_message(conversation_id, "assistant", reply)
             return {"messages": [{"text": reply}]}
