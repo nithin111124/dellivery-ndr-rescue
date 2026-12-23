@@ -356,7 +356,7 @@ class NDRAgentTests(unittest.TestCase):
                 self._idx = 0
 
             def execute(self, sql, params=()):
-                if "ADD COLUMN IF NOT EXISTS" in sql:
+                if "ADD COLUMN IF NOT EXISTS" in sql or sql.strip().upper().startswith("SET LOCAL LOCK_TIMEOUT"):
                     return
                 s = sql.replace("%s", "?").replace("FOR UPDATE", "")
                 s = s.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")

@@ -384,6 +384,8 @@ class WebChatTests(unittest.TestCase):
                 self._rows = []
 
             def execute(self, sql, params=()):
+                if sql.strip().upper().startswith("SET LOCAL LOCK_TIMEOUT"):
+                    return
                 if "ADD COLUMN IF NOT EXISTS" in sql:
                     # Parse column name & check if exists in SQLite
                     col = sql.split("ADD COLUMN IF NOT EXISTS ", 1)[1].split()[0]
@@ -430,3 +432,145 @@ class WebChatTests(unittest.TestCase):
         self.assertIsNotNone(pg_store.get_conversation("pg-leg-1"))
         self.assertIsNone(pg_store.get_conversation_by_token(""))
         pg_store.close()
+
+
+    def test_postgres_reads_commit_lock_timeout_and_outreach_mid_request_shutdown(self) -> None:
+        import sqlite3
+        from dellivery_tms.storage import PostgresIdempotencyStore
+        from ndr_agent.storage import PostgresAgentStore
+
+        class TrackingPgCursor:
+            def __init__(self, conn_obj):
+                self._conn_obj = conn_obj
+                self._rows = []
+
+            def execute(self, sql, params=()):
+                self._conn_obj.executed.append(sql.strip())
+                if sql.strip().upper().startswith("SET LOCAL LOCK_TIMEOUT"):
+                    return
+                if "ADD COLUMN IF NOT EXISTS" in sql:
+                    col = sql.split("ADD COLUMN IF NOT EXISTS ", 1)[1].split()[0]
+                    existing = {r[1] for r in self._conn_obj._c.execute("PRAGMA table_info(conversations)").fetchall()}
+                    if col in existing:
+                        return
+                    sql = sql.replace("ADD COLUMN IF NOT EXISTS ", "ADD COLUMN ")
+                s = sql.replace("%s", "?").replace("FOR UPDATE", "")
+                s = s.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+                s = s.replace("BOOLEAN NOT NULL DEFAULT FALSE", "INTEGER NOT NULL DEFAULT 0")
+                if "RETURNING *" in s:
+                    s = s.replace("RETURNING *", "")
+                    cur = self._conn_obj._c.execute(s, params)
+                    self._rows = [dict(self._conn_obj._c.execute("SELECT * FROM shipment_events WHERE id = ?", (cur.lastrowid,)).fetchone())]
+                    return
+                cur = self._conn_obj._c.execute(s, params)
+                self._rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class TrackingPgConn:
+            def __init__(self):
+                self._c = sqlite3.connect(":memory:", check_same_thread=False)
+                self._c.row_factory = sqlite3.Row
+                self.commits = 0
+                self.rollbacks = 0
+                self.executed: list[str] = []
+
+            def cursor(self):
+                return TrackingPgCursor(self)
+
+            def commit(self):
+                self.commits += 1
+                self._c.commit()
+
+            def rollback(self):
+                self.rollbacks += 1
+                self._c.rollback()
+
+            def close(self):
+                self._c.close()
+
+        conn_agent = TrackingPgConn()
+        pg_agent = PostgresAgentStore("postgresql://fake/t1", connect_fn=lambda _: conn_agent, lock_timeout_ms=3000)
+        self.assertTrue(any("SET LOCAL lock_timeout = '3000ms'" in s for s in conn_agent.executed))
+        base_commits = conn_agent.commits
+
+        # Every read method must commit its transaction (never stay idle in transaction)
+        pg_agent.is_phone_opted_out("sha256:none")
+        pg_agent.get_conversation("none")
+        pg_agent.get_conversation_by_token("none-tok")
+        pg_agent.get_latest_conversation_by_awb("NONE")
+        pg_agent.list_messages("none")
+        pg_agent.get_shipment_timeline("NONE")
+        pg_agent.list_active_outreach_jobs()
+        self.assertEqual(conn_agent.commits, base_commits + 7)
+        pg_agent.close()
+
+        conn_idem = TrackingPgConn()
+        pg_idem = PostgresIdempotencyStore("postgresql://fake/t2", connect_fn=lambda _: conn_idem, lock_timeout_ms=2500)
+        self.assertTrue(any("SET LOCAL lock_timeout = '2500ms'" in s for s in conn_idem.executed))
+        idem_base = conn_idem.commits
+        pg_idem.get_write_record("none")
+        pg_idem.list_unknown_writes()
+        self.assertEqual(conn_idem.commits, idem_base + 2)
+        pg_idem.close()
+
+        # Lock timeout during migration raises clear RuntimeError and rolls back
+        class LockFailConn(TrackingPgConn):
+            def cursor(self):
+                outer = self
+
+                class FailCur(TrackingPgCursor):
+                    def execute(self, sql, params=()):
+                        if "ALTER TABLE" in sql:
+                            raise RuntimeError("canceling statement due to lock timeout")
+                        return super().execute(sql, params)
+
+                return FailCur(outer)
+
+        fail_conn = LockFailConn()
+        with self.assertRaises(RuntimeError) as ctx:
+            PostgresAgentStore("postgresql://fake/fail", connect_fn=lambda _: fail_conn, lock_timeout_ms=1000)
+        self.assertIn("lock_timeout=1000ms", str(ctx.exception))
+        self.assertGreaterEqual(fail_conn.rollbacks, 1)
+
+        # OutreachWorker.stop() finishes cleanly while mid-request across multiple pages
+        import threading
+        self.tms_server.ndr_items = [
+            {
+                "ndr_id": f"NDR_SD_{i}",
+                "awb": f"AWB_SD_{i}",
+                "brand": "Wakefit",
+                "status": "open",
+                "attempt_no": 1,
+                "attempted_at": self.clock[0].isoformat(),
+                "reason_code": "CUSTOMER_NOT_REACHABLE",
+                "customer": {"name": "S", "phone": f"989990{i:04d}", "preferred_language": "en"},
+                "address": {"line1": "1 St", "city": "Pune", "pincode": "411001"},
+            }
+            for i in range(110)  # 3 pages at per_page=50
+        ]
+        page1_seen = threading.Event()
+        pages_fetched = []
+
+        def on_req(method, path, headers, body):
+            if method == "GET" and path.startswith("/v1/ndr"):
+                pages_fetched.append(path)
+                page1_seen.set()
+
+        self.tms_server.on_request_callback = on_req
+        worker = OutreachWorker(
+            tms_client=self.tms_client,
+            store=self.store,
+            api_key_fn=lambda: "k-shutdown",
+            now_fn=lambda: self.clock[0],
+            poll_interval_seconds=60.0,
+            reserve_for_live=0,
+        )
+        worker.start()
+        self.assertTrue(page1_seen.wait(timeout=3.0))
+        worker.stop(timeout=3.0)
+        self.assertIsNone(worker._thread)

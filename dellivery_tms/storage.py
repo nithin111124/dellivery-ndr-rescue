@@ -402,17 +402,25 @@ class PostgresIdempotencyStore:
         database_url: str,
         *,
         connect_fn: Callable[[str], Any] | None = None,
+        lock_timeout_ms: int = 5000,
     ) -> None:
         self._database_url = database_url
         self._lock = threading.Lock()
         self._conn = (connect_fn or _connect_postgres)(database_url)
         with self._lock:
-            cur = self._conn.cursor()
-            for stmt in _PG_SCHEMA_SQL.strip().split(";"):
-                s = stmt.strip()
-                if s:
-                    cur.execute(s)
-            self._conn.commit()
+            try:
+                cur = self._conn.cursor()
+                cur.execute(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'")
+                for stmt in _PG_SCHEMA_SQL.strip().split(";"):
+                    s = stmt.strip()
+                    if s:
+                        cur.execute(s)
+                self._conn.commit()
+            except Exception as exc:
+                self._conn.rollback()
+                raise RuntimeError(
+                    f"Postgres idempotency store migration failed (lock_timeout={lock_timeout_ms}ms): {exc}"
+                ) from exc
 
     @property
     def db_path(self) -> str:
@@ -640,8 +648,7 @@ class PostgresIdempotencyStore:
         return self._run_tx(_tx)
 
     def get_write_record(self, key_or_fingerprint: str) -> WriteRecord | None:
-        with self._lock:
-            cur = self._conn.cursor()
+        def _tx(cur) -> WriteRecord | None:
             cur.execute(
                 "SELECT * FROM idempotent_writes WHERE action_fingerprint = %s OR idempotency_key = %s",
                 (key_or_fingerprint, key_or_fingerprint),
@@ -649,14 +656,17 @@ class PostgresIdempotencyStore:
             row = cur.fetchone()
             return _row_to_record(row) if row is not None else None
 
+        return self._run_tx(_tx)
+
     def list_unknown_writes(self) -> list[WriteRecord]:
-        with self._lock:
-            cur = self._conn.cursor()
+        def _tx(cur) -> list[WriteRecord]:
             cur.execute(
                 "SELECT * FROM idempotent_writes WHERE status = %s ORDER BY created_at ASC",
                 (WriteStatus.UNKNOWN.value,),
             )
             return [_row_to_record(row) for row in cur.fetchall()]
+
+        return self._run_tx(_tx)
 
 
 def create_idempotency_store(

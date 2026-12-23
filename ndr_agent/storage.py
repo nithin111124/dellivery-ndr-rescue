@@ -832,36 +832,44 @@ class PostgresAgentStore:
         database_url: str,
         *,
         connect_fn: Callable[[str], Any] | None = None,
+        lock_timeout_ms: int = 5000,
     ) -> None:
         self._lock = threading.Lock()
         self._conn = (connect_fn or _connect_postgres)(database_url)
         with self._lock:
-            cur = self._conn.cursor()
-            for stmt in _PG_SCHEMA.strip().split(";"):
-                s = stmt.strip()
-                if s:
-                    cur.execute(s)
-            for col_name, col_def in (
-                ("language", "TEXT NOT NULL DEFAULT 'en'"),
-                ("reason_code", "TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE'"),
-                ("pending_action", "TEXT"),
-                ("proposed_line1", "TEXT"),
-                ("proposed_landmark", "TEXT"),
-                ("proposed_city", "TEXT"),
-                ("proposed_pincode", "TEXT"),
-                ("proposed_rto_reason", "TEXT"),
-                ("ndr_city", "TEXT"),
-                ("ndr_pincode", "TEXT"),
-                ("human_takeover", "BOOLEAN NOT NULL DEFAULT FALSE"),
-                ("last_customer_reply_at", "TEXT"),
-                ("chat_token", "TEXT"),
-                ("started_by", "TEXT NOT NULL DEFAULT 'eval'"),
-            ):
-                cur.execute(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
-            cur.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token)"
-            )
-            self._conn.commit()
+            try:
+                cur = self._conn.cursor()
+                cur.execute(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'")
+                for stmt in _PG_SCHEMA.strip().split(";"):
+                    s = stmt.strip()
+                    if s:
+                        cur.execute(s)
+                for col_name, col_def in (
+                    ("language", "TEXT NOT NULL DEFAULT 'en'"),
+                    ("reason_code", "TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE'"),
+                    ("pending_action", "TEXT"),
+                    ("proposed_line1", "TEXT"),
+                    ("proposed_landmark", "TEXT"),
+                    ("proposed_city", "TEXT"),
+                    ("proposed_pincode", "TEXT"),
+                    ("proposed_rto_reason", "TEXT"),
+                    ("ndr_city", "TEXT"),
+                    ("ndr_pincode", "TEXT"),
+                    ("human_takeover", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                    ("last_customer_reply_at", "TEXT"),
+                    ("chat_token", "TEXT"),
+                    ("started_by", "TEXT NOT NULL DEFAULT 'eval'"),
+                ):
+                    cur.execute(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token)"
+                )
+                self._conn.commit()
+            except Exception as exc:
+                self._conn.rollback()
+                raise RuntimeError(
+                    f"Postgres agent store migration failed (lock_timeout={lock_timeout_ms}ms): {exc}"
+                ) from exc
 
     def close(self) -> None:
         with self._lock:
@@ -879,10 +887,11 @@ class PostgresAgentStore:
                 raise
 
     def is_phone_opted_out(self, phone_hash: str) -> bool:
-        with self._lock:
-            cur = self._conn.cursor()
+        def _tx(cur) -> bool:
             cur.execute("SELECT 1 FROM opted_out_phones WHERE phone_hash = %s", (phone_hash,))
             return cur.fetchone() is not None
+
+        return self._run_tx(_tx)
 
     def mark_phone_opted_out(self, phone_hash: str, *, awb: str, reason: str = "STOP") -> None:
         def _tx(cur):
@@ -949,27 +958,31 @@ class PostgresAgentStore:
         return self._run_tx(_tx)
 
     def get_conversation(self, conversation_id: str) -> ConversationRecord | None:
-        with self._lock:
-            cur = self._conn.cursor()
+        def _tx(cur) -> ConversationRecord | None:
             cur.execute("SELECT * FROM conversations WHERE conversation_id = %s", (conversation_id,))
             row = cur.fetchone()
             return _row_to_conv(row) if row is not None else None
 
+        return self._run_tx(_tx)
+
     def get_conversation_by_token(self, chat_token: str) -> ConversationRecord | None:
         if not chat_token or not chat_token.strip():
             return None
-        with self._lock:
-            cur = self._conn.cursor()
+
+        def _tx(cur) -> ConversationRecord | None:
             cur.execute("SELECT * FROM conversations WHERE chat_token = %s", (chat_token,))
             row = cur.fetchone()
             return _row_to_conv(row) if row is not None else None
 
+        return self._run_tx(_tx)
+
     def get_latest_conversation_by_awb(self, awb: str) -> ConversationRecord | None:
-        with self._lock:
-            cur = self._conn.cursor()
+        def _tx(cur) -> ConversationRecord | None:
             cur.execute("SELECT * FROM conversations WHERE awb = %s ORDER BY created_at DESC LIMIT 1", (awb,))
             row = cur.fetchone()
             return _row_to_conv(row) if row is not None else None
+
+        return self._run_tx(_tx)
 
     def update_conversation(
         self,
@@ -1063,13 +1076,14 @@ class PostgresAgentStore:
         self._run_tx(_tx)
 
     def list_messages(self, conversation_id: str) -> list[dict[str, str]]:
-        with self._lock:
-            cur = self._conn.cursor()
+        def _tx(cur) -> list[dict[str, str]]:
             cur.execute(
                 "SELECT role, content, created_at FROM conversation_messages WHERE conversation_id = %s ORDER BY id ASC",
                 (conversation_id,),
             )
             return [{"role": r["role"], "content": r["content"], "created_at": r["created_at"]} for r in cur.fetchall()]
+
+        return self._run_tx(_tx)
 
     def add_shipment_event(
         self,
@@ -1096,10 +1110,11 @@ class PostgresAgentStore:
         return self._run_tx(_tx)
 
     def get_shipment_timeline(self, awb: str) -> list[ShipmentEventRecord]:
-        with self._lock:
-            cur = self._conn.cursor()
+        def _tx(cur) -> list[ShipmentEventRecord]:
             cur.execute("SELECT * FROM shipment_events WHERE awb = %s ORDER BY id ASC", (awb,))
             return [_row_to_event(r) for r in cur.fetchall()]
+
+        return self._run_tx(_tx)
 
     def claim_and_start_outreach(
         self,
@@ -1201,8 +1216,7 @@ class PostgresAgentStore:
         return self._run_tx(_tx)
 
     def list_active_outreach_jobs(self) -> list[tuple[OutreachJobRecord, ConversationRecord]]:
-        with self._lock:
-            cur = self._conn.cursor()
+        def _tx(cur) -> list[tuple[OutreachJobRecord, ConversationRecord]]:
             cur.execute(
                 """
                 SELECT j.*, c.state AS c_state, c.language AS c_language, c.reason_code AS c_reason_code,
@@ -1252,6 +1266,8 @@ class PostgresAgentStore:
                 )
                 out.append((job, conv))
             return out
+
+        return self._run_tx(_tx)
 
     def mark_outreach_reminded(
         self,

@@ -123,7 +123,7 @@ class OutreachWorker:
                 open_ndrs: list[dict[str, Any]] = []
                 page = 1
                 seen_pages: set[int] = set()
-                while True:
+                while not self._stop_event.is_set():
                     if not self._tms.has_background_budget(raw_key, reserve_for_live=self.reserve_for_live):
                         stats["skipped_budget"] += 1
                         break
@@ -138,7 +138,7 @@ class OutreachWorker:
                 open_ndrs.sort(key=lambda item: str(item.get("attempted_at") or ""), reverse=True)
 
                 for ndr in open_ndrs:
-                    if stats["started"] >= self.max_new_per_cycle:
+                    if self._stop_event.is_set() or stats["started"] >= self.max_new_per_cycle:
                         break
                     try:
                         awb = str(ndr.get("awb") or "").strip()
@@ -175,6 +175,8 @@ class OutreachWorker:
         try:
             active_jobs = self._store.list_active_outreach_jobs()
             for job, conv in active_jobs:
+                if self._stop_event.is_set():
+                    break
                 try:
                     # Never remind or auto-flag opted-out, resolved, abusive-closed, or human-takeover chats
                     if conv.state in RESOLVED_STATES or conv.human_takeover or conv.needs_ops:
