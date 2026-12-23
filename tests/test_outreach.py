@@ -261,3 +261,101 @@ class OutreachTests(unittest.TestCase):
         )
         stats_err = worker_err.run_once()
         self.assertEqual(stats_err["started"], 0)
+
+
+    def test_cursor_resumes_across_cycles_and_checks_last_pages_after_full_pass(self) -> None:
+        # 120 open NDRs = 3 pages (50, 50, 20). With max_rpm=30 and reserve_for_live=29,
+        # background budget allows 1 page per cycle (never blocking live chats).
+        items = [
+            {
+                "ndr_id": f"NDR_CUR_{i:03d}",
+                "awb": f"AWB_CUR_{i:03d}",
+                "brand": "Wakefit",
+                "status": "open",
+                "attempt_no": 1,
+                "attempted_at": (self.clock[0] + timedelta(minutes=i)).isoformat(),
+                "reason_code": "CUSTOMER_NOT_REACHABLE",
+                "customer": {"name": f"U{i}", "phone": f"987000{i:04d}", "preferred_language": "en"},
+                "address": {"line1": "10 St", "city": "Pune", "pincode": "411001"},
+            }
+            for i in range(120)
+        ]
+        self.tms_server.ndr_items = items
+
+        worker = OutreachWorker(
+            tms_client=self.tms_client,
+            store=self.store,
+            api_key_fn=lambda: "k-cursor",
+            now_fn=lambda: self.clock[0],
+            max_new_per_cycle=2,
+            reserve_for_live=29,  # 30 - 29 = 1 request per 60s window
+        )
+
+        # Cycle 1: reads page 1, hits budget before page 2 -> saves next_page=2
+        s1 = worker.run_once()
+        self.assertEqual(s1["skipped_budget"], 1)
+        c1 = self.store.get_outreach_cursor()
+        self.assertEqual(c1.next_page, 2)
+        self.assertFalse(c1.full_pass_done)
+
+        # Advance 61s -> Cycle 2: reads page 2 -> saves next_page=3
+        self.clock[0] += timedelta(seconds=61)
+        # Reset limiter window using clock_fn? Limiter uses time.monotonic by default;
+        # use a fresh TMSClient with controllable monotonic clock for deterministic window reset!
+        self.tms_client.close()
+        mono = [100.0]
+        self.tms_client = TMSClient(
+            self.tms_server.base_url,
+            db_path=self.db_path,
+            max_rpm=30,
+            max_retries=0,
+            backoff_base=0.01,
+            backoff_jitter=0.0,
+            timeout=1.0,
+            clock_fn=lambda: mono[0],
+            wall_clock_fn=lambda: self.clock[0],
+        )
+        worker._tms = self.tms_client
+        # Clear cursor and run 3 cycles cleanly with controllable monotonic clock
+        self.store.save_outreach_cursor(next_page=1, last_total_pages=1, full_pass_done=False)
+
+        self.tms_server.requests.clear()
+        s_p1 = worker.run_once()
+        self.assertEqual(s_p1["skipped_budget"], 1)
+        self.assertEqual(self.store.get_outreach_cursor().next_page, 2)
+
+        mono[0] += 61.0
+        s_p2 = worker.run_once()
+        self.assertEqual(s_p2["skipped_budget"], 1)
+        self.assertEqual(self.store.get_outreach_cursor().next_page, 3)
+
+        mono[0] += 61.0
+        s_p3 = worker.run_once()
+        self.assertEqual(s_p3["skipped_budget"], 0)
+        c_done = self.store.get_outreach_cursor()
+        self.assertTrue(c_done.full_pass_done)
+        self.assertEqual(c_done.last_total_pages, 3)
+
+        # Now add a brand-new NDR at the end (page 3) and give full budget (reserve=0).
+        # Next cycle must check tail pages (starting at page 2) and pick up AWB_CUR_NEW immediately!
+        items.append(
+            {
+                "ndr_id": "NDR_CUR_NEW",
+                "awb": "AWB_CUR_NEW",
+                "brand": "Wakefit",
+                "status": "open",
+                "attempt_no": 1,
+                "attempted_at": (self.clock[0] + timedelta(minutes=999)).isoformat(),
+                "reason_code": "CUSTOMER_NOT_REACHABLE",
+                "customer": {"name": "New", "phone": "9879999999", "preferred_language": "en"},
+                "address": {"line1": "10 St", "city": "Pune", "pincode": "411001"},
+            }
+        )
+        worker.reserve_for_live = 0
+        mono[0] += 61.0
+        self.tms_server.requests.clear()
+        s_tail = worker.run_once()
+        self.assertGreaterEqual(s_tail["started"], 1)
+        fetched_pages = [r.query.get("page", ["?"])[0] for r in self.tms_server.requests if r.path == "/v1/ndr"]
+        self.assertEqual(fetched_pages, ["2", "3"])
+        self.assertIsNotNone(self.store.get_latest_conversation_by_awb("AWB_CUR_NEW"))

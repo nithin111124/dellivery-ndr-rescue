@@ -62,6 +62,13 @@ class OutreachJobRecord:
 
 
 @dataclass(frozen=True)
+class OutreachCursorRecord:
+    next_page: int
+    last_total_pages: int
+    full_pass_done: bool
+
+
+@dataclass(frozen=True)
 class ShipmentEventRecord:
     id: int
     awb: str
@@ -194,6 +201,14 @@ CREATE TABLE IF NOT EXISTS shipment_events (
     created_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shipment_events_awb ON shipment_events(awb, id);
+
+CREATE TABLE IF NOT EXISTS outreach_cursor (
+    id               INTEGER PRIMARY KEY,
+    next_page        INTEGER NOT NULL DEFAULT 1,
+    last_total_pages INTEGER NOT NULL DEFAULT 1,
+    full_pass_done   INTEGER NOT NULL DEFAULT 0,
+    updated_at       TEXT NOT NULL
+);
 """
 
 _PG_SCHEMA = """
@@ -263,6 +278,14 @@ CREATE TABLE IF NOT EXISTS shipment_events (
     created_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shipment_events_awb ON shipment_events(awb, id);
+
+CREATE TABLE IF NOT EXISTS outreach_cursor (
+    id               INTEGER PRIMARY KEY,
+    next_page        INTEGER NOT NULL DEFAULT 1,
+    last_total_pages INTEGER NOT NULL DEFAULT 1,
+    full_pass_done   BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at       TEXT NOT NULL
+);
 """
 
 
@@ -823,6 +846,41 @@ class SQLiteAgentStore:
 
         self._run_immediate(_tx)
 
+    def get_outreach_cursor(self) -> OutreachCursorRecord:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM outreach_cursor WHERE id = 1").fetchone()
+            if row is None:
+                return OutreachCursorRecord(next_page=1, last_total_pages=1, full_pass_done=False)
+            return OutreachCursorRecord(
+                next_page=int(row["next_page"]),
+                last_total_pages=int(row["last_total_pages"]),
+                full_pass_done=bool(row["full_pass_done"]),
+            )
+
+    def save_outreach_cursor(
+        self,
+        *,
+        next_page: int,
+        last_total_pages: int,
+        full_pass_done: bool,
+    ) -> None:
+        def _tx() -> None:
+            now = _utc_now_iso()
+            self._conn.execute(
+                """
+                INSERT INTO outreach_cursor (id, next_page, last_total_pages, full_pass_done, updated_at)
+                VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    next_page = excluded.next_page,
+                    last_total_pages = excluded.last_total_pages,
+                    full_pass_done = excluded.full_pass_done,
+                    updated_at = excluded.updated_at
+                """,
+                (int(next_page), int(last_total_pages), int(full_pass_done), now),
+            )
+
+        self._run_immediate(_tx)
+
 
 class PostgresAgentStore:
     """Thread-safe Postgres store for conversations, opt-outs, and shipment timelines."""
@@ -1316,6 +1374,44 @@ class PostgresAgentStore:
             cur.execute(
                 "INSERT INTO shipment_events (awb, conversation_id, event_type, details_json, created_at) VALUES (%s, %s, 'flagged_for_ops', %s, %s)",
                 (awb, conversation_id, details, now_iso),
+            )
+
+        self._run_tx(_tx)
+
+    def get_outreach_cursor(self) -> OutreachCursorRecord:
+        def _tx(cur) -> OutreachCursorRecord:
+            cur.execute("SELECT * FROM outreach_cursor WHERE id = 1")
+            row = cur.fetchone()
+            if row is None:
+                return OutreachCursorRecord(next_page=1, last_total_pages=1, full_pass_done=False)
+            return OutreachCursorRecord(
+                next_page=int(row["next_page"]),
+                last_total_pages=int(row["last_total_pages"]),
+                full_pass_done=bool(row["full_pass_done"]),
+            )
+
+        return self._run_tx(_tx)
+
+    def save_outreach_cursor(
+        self,
+        *,
+        next_page: int,
+        last_total_pages: int,
+        full_pass_done: bool,
+    ) -> None:
+        def _tx(cur) -> None:
+            now = _utc_now_iso()
+            cur.execute(
+                """
+                INSERT INTO outreach_cursor (id, next_page, last_total_pages, full_pass_done, updated_at)
+                VALUES (1, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    next_page = EXCLUDED.next_page,
+                    last_total_pages = EXCLUDED.last_total_pages,
+                    full_pass_done = EXCLUDED.full_pass_done,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (int(next_page), int(last_total_pages), bool(full_pass_done), now),
             )
 
         self._run_tx(_tx)

@@ -120,19 +120,60 @@ class OutreachWorker:
         raw_key = (self._api_key_fn() or "").strip()
         if raw_key:
             try:
+                cursor = self._store.get_outreach_cursor()
                 open_ndrs: list[dict[str, Any]] = []
-                page = 1
                 seen_pages: set[int] = set()
-                while not self._stop_event.is_set():
-                    if not self._tms.has_background_budget(raw_key, reserve_for_live=self.reserve_for_live):
-                        stats["skipped_budget"] += 1
-                        break
-                    res_page = self._tms.list_ndr(status="open", page=page, per_page=50, api_key=raw_key)
-                    open_ndrs.extend(res_page.items)
-                    if res_page.next_page is None or res_page.next_page in seen_pages:
-                        break
-                    seen_pages.add(page)
-                    page = res_page.next_page
+
+                if cursor.full_pass_done:
+                    # After one full pass, check the last pages every cycle so new NDRs are reached quickly
+                    page = max(1, cursor.last_total_pages - 1)
+                    last_page_seen = cursor.last_total_pages
+                    while not self._stop_event.is_set():
+                        if not self._tms.has_background_budget(raw_key, reserve_for_live=self.reserve_for_live):
+                            stats["skipped_budget"] += 1
+                            break
+                        res_page = self._tms.list_ndr(status="open", page=page, per_page=50, api_key=raw_key)
+                        open_ndrs.extend(res_page.items)
+                        last_page_seen = max(last_page_seen, page)
+                        if res_page.next_page is None or res_page.next_page in seen_pages:
+                            self._store.save_outreach_cursor(
+                                next_page=1,
+                                last_total_pages=last_page_seen,
+                                full_pass_done=True,
+                            )
+                            break
+                        seen_pages.add(page)
+                        page = res_page.next_page
+                else:
+                    # Initial full pass: resume from saved page position and continue across cycles
+                    page = max(1, cursor.next_page)
+                    last_total = max(cursor.last_total_pages, page)
+                    while not self._stop_event.is_set():
+                        if not self._tms.has_background_budget(raw_key, reserve_for_live=self.reserve_for_live):
+                            stats["skipped_budget"] += 1
+                            self._store.save_outreach_cursor(
+                                next_page=page,
+                                last_total_pages=last_total,
+                                full_pass_done=False,
+                            )
+                            break
+                        res_page = self._tms.list_ndr(status="open", page=page, per_page=50, api_key=raw_key)
+                        open_ndrs.extend(res_page.items)
+                        last_total = max(last_total, page)
+                        if res_page.next_page is None or res_page.next_page in seen_pages:
+                            self._store.save_outreach_cursor(
+                                next_page=1,
+                                last_total_pages=last_total,
+                                full_pass_done=True,
+                            )
+                            break
+                        seen_pages.add(page)
+                        page = res_page.next_page
+                        self._store.save_outreach_cursor(
+                            next_page=page,
+                            last_total_pages=last_total,
+                            full_pass_done=False,
+                        )
 
                 # Newest NDRs first so backlog doesn't starve fresh failures
                 open_ndrs.sort(key=lambda item: str(item.get("attempted_at") or ""), reverse=True)

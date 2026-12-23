@@ -57,6 +57,10 @@ def create_app(
     app = FastAPI(title="Dellivery NDR Rescue Agent (CUSTOMER_NOT_REACHABLE)")
     basic_security = HTTPBasic(auto_error=False)
 
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     def require_ops_auth(
         request: Request,
         credentials: HTTPBasicCredentials | None = Depends(basic_security),

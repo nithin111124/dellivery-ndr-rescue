@@ -101,6 +101,11 @@ class WebChatTests(unittest.TestCase):
         os.environ["TMS_API_KEY"] = "outreach-env-key"
         try:
             with TestClient(app) as client:
+                # 0. Health check works without auth
+                r_health = client.get("/health")
+                self.assertEqual(r_health.status_code, 200)
+                self.assertEqual(r_health.json(), {"status": "ok"})
+
                 # 1. Ops chat-link route requires OPS_PASSWORD
                 self.assertEqual(client.get("/api/ops/shipments/AWB_WC_1/chat-link").status_code, 401)
                 r_link = client.get("/api/ops/shipments/AWB_WC_1/chat-link", auth=("ops", "ops-pw"))
