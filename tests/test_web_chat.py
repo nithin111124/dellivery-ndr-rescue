@@ -272,3 +272,161 @@ class WebChatTests(unittest.TestCase):
             r_a = engine.handle_message(conversation_id=cid_a, text=msg)
             self.assertEqual(self.tms_server.reattempt_count(awb_amb), 0)
             self.assertIn("couldn't process", r_a["messages"][0]["text"].lower())
+
+
+    def test_upgrades_a899c0e_schema_without_dropping_data_or_breaking_null_chat_tokens(self) -> None:
+        import sqlite3
+        from ndr_agent.storage import PostgresAgentStore
+
+        a899c0e_sql = """
+        CREATE TABLE opted_out_phones (
+            phone_hash TEXT PRIMARY KEY,
+            awb        TEXT NOT NULL,
+            reason     TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE conversations (
+            conversation_id     TEXT PRIMARY KEY,
+            awb                 TEXT NOT NULL,
+            attempt_no          INTEGER NOT NULL,
+            phone_hash          TEXT NOT NULL,
+            state               TEXT NOT NULL,
+            language            TEXT NOT NULL DEFAULT 'en',
+            reason_code         TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE',
+            pending_action      TEXT,
+            proposed_date       TEXT,
+            proposed_slot       TEXT,
+            proposed_line1      TEXT,
+            proposed_landmark   TEXT,
+            proposed_city       TEXT,
+            proposed_pincode    TEXT,
+            proposed_rto_reason TEXT,
+            ndr_city            TEXT,
+            ndr_pincode         TEXT,
+            idempotency_key     TEXT,
+            action_fingerprint  TEXT,
+            needs_ops           INTEGER NOT NULL DEFAULT 0,
+            human_takeover      INTEGER NOT NULL DEFAULT 0,
+            last_customer_reply_at TEXT,
+            created_at          TEXT NOT NULL,
+            updated_at          TEXT NOT NULL
+        );
+        CREATE TABLE conversation_messages (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL,
+            role            TEXT NOT NULL,
+            content         TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+        );
+        CREATE TABLE shipment_events (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            awb             TEXT NOT NULL,
+            conversation_id TEXT,
+            event_type      TEXT NOT NULL,
+            details_json    TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+        );
+        CREATE TABLE outreach_jobs (
+            awb              TEXT NOT NULL,
+            attempt_no       INTEGER NOT NULL,
+            conversation_id  TEXT,
+            phone_hash       TEXT NOT NULL,
+            status           TEXT NOT NULL,
+            initial_sent_at  TEXT NOT NULL,
+            reminder_sent_at TEXT,
+            ops_flagged_at   TEXT,
+            PRIMARY KEY (awb, attempt_no)
+        );
+        """
+        legacy_db = Path(self.tmpdir.name) / "legacy_a899c0e.db"
+        conn = sqlite3.connect(legacy_db)
+        conn.executescript(a899c0e_sql)
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                conversation_id, awb, attempt_no, phone_hash, state, created_at, updated_at
+            ) VALUES ('cid-legacy-1', 'AWB_LEG_1', 1, 'sha256:p1', 'CONFIRMED', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                conversation_id, awb, attempt_no, phone_hash, state, created_at, updated_at
+            ) VALUES ('cid-legacy-2', 'AWB_LEG_2', 1, 'sha256:p2', 'AWAITING_SLOT', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        # Re-open with new SQLiteAgentStore -> must migrate cleanly without dropping rows
+        migrated_sqlite = SQLiteAgentStore(legacy_db)
+        rec1 = migrated_sqlite.get_conversation("cid-legacy-1")
+        rec2 = migrated_sqlite.get_conversation("cid-legacy-2")
+        self.assertIsNotNone(rec1)
+        self.assertIsNotNone(rec2)
+        self.assertEqual(rec1.chat_token, "")
+        self.assertEqual(rec1.started_by, "eval")
+        self.assertIsNone(migrated_sqlite.get_conversation_by_token(""))
+        new_rec = migrated_sqlite.create_conversation(
+            conversation_id="cid-new-1",
+            awb="AWB_NEW_1",
+            attempt_no=1,
+            phone_hash="sha256:p3",
+            state="AWAITING_SLOT",
+        )
+        self.assertGreaterEqual(len(new_rec.chat_token), 32)
+        migrated_sqlite.close()
+
+        # Also verify PostgresAgentStore migration against an a899c0e Postgres-like DB
+        class FakePgCursor:
+            def __init__(self, c):
+                self._c = c
+                self._rows = []
+
+            def execute(self, sql, params=()):
+                if "ADD COLUMN IF NOT EXISTS" in sql:
+                    # Parse column name & check if exists in SQLite
+                    col = sql.split("ADD COLUMN IF NOT EXISTS ", 1)[1].split()[0]
+                    existing = {r[1] for r in self._c.execute("PRAGMA table_info(conversations)").fetchall()}
+                    if col in existing:
+                        return
+                    sql = sql.replace("ADD COLUMN IF NOT EXISTS ", "ADD COLUMN ")
+                s = sql.replace("%s", "?").replace("FOR UPDATE", "")
+                s = s.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+                s = s.replace("BOOLEAN NOT NULL DEFAULT FALSE", "INTEGER NOT NULL DEFAULT 0")
+                cur = self._c.execute(s, params)
+                self._rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+        class FakePgConn:
+            def __init__(self):
+                self._c = sqlite3.connect(":memory:", check_same_thread=False)
+                self._c.row_factory = sqlite3.Row
+                self._c.executescript(a899c0e_sql)
+                self._c.execute(
+                    "INSERT INTO conversations (conversation_id, awb, attempt_no, phone_hash, state, created_at, updated_at) "
+                    "VALUES ('pg-leg-1', 'AWB_PG_1', 1, 'sha256:pg1', 'CONFIRMED', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')"
+                )
+                self._c.commit()
+
+            def cursor(self):
+                return FakePgCursor(self._c)
+
+            def commit(self):
+                self._c.commit()
+
+            def rollback(self):
+                self._c.rollback()
+
+            def close(self):
+                self._c.close()
+
+        pg_store = PostgresAgentStore("postgresql://fake/legacy", connect_fn=lambda _: FakePgConn())
+        self.assertIsNotNone(pg_store.get_conversation("pg-leg-1"))
+        self.assertIsNone(pg_store.get_conversation_by_token(""))
+        pg_store.close()

@@ -163,7 +163,6 @@ CREATE TABLE IF NOT EXISTS conversations (
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token);
 
 CREATE TABLE IF NOT EXISTS outreach_jobs (
     awb              TEXT NOT NULL,
@@ -233,7 +232,6 @@ CREATE TABLE IF NOT EXISTS conversations (
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token);
 
 CREATE TABLE IF NOT EXISTS outreach_jobs (
     awb              TEXT NOT NULL,
@@ -362,6 +360,9 @@ class SQLiteAgentStore:
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_def}")
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token)"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -462,6 +463,8 @@ class SQLiteAgentStore:
             return _row_to_conv(row) if row is not None else None
 
     def get_conversation_by_token(self, chat_token: str) -> ConversationRecord | None:
+        if not chat_token or not chat_token.strip():
+            return None
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM conversations WHERE chat_token = ?",
@@ -855,6 +858,9 @@ class PostgresAgentStore:
                 ("started_by", "TEXT NOT NULL DEFAULT 'eval'"),
             ):
                 cur.execute(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+            cur.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token)"
+            )
             self._conn.commit()
 
     def close(self) -> None:
@@ -950,6 +956,8 @@ class PostgresAgentStore:
             return _row_to_conv(row) if row is not None else None
 
     def get_conversation_by_token(self, chat_token: str) -> ConversationRecord | None:
+        if not chat_token or not chat_token.strip():
+            return None
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("SELECT * FROM conversations WHERE chat_token = %s", (chat_token,))
