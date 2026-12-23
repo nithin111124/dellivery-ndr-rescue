@@ -116,6 +116,7 @@ def main() -> int:
                         "city": city,
                     }
 
+                orig_pin = f"{gold['pincode'][:3]}001" if expected == "address_update" and gold.get("pincode") else "400001"
                 tms_server.ndr_items = [
                     {
                         "ndr_id": f"NDR_EVAL_{idx}",
@@ -132,7 +133,7 @@ def main() -> int:
                         "address": {
                             "line1": "10, Sample Street",
                             "city": city,
-                            "pincode": "400001",
+                            "pincode": orig_pin,
                         },
                     }
                 ]

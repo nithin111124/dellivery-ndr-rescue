@@ -116,6 +116,7 @@ class ConversationEngine:
         phone = str(customer.get("phone") or ndr.get("customer_phone") or "")
         name = customer.get("name") or ndr.get("customer_name")
         ndr_city = address.get("city") or ndr.get("city")
+        ndr_pincode = str(address.get("pincode") or ndr.get("pincode") or "").strip() or None
         phone_hash = hash_phone(phone) if phone else f"awb:{awb}"
 
         if self._store.is_phone_opted_out(phone_hash):
@@ -189,6 +190,7 @@ class ConversationEngine:
             state=init_state,
             reason_code=reason_code,
             ndr_city=ndr_city,
+            ndr_pincode=ndr_pincode,
             pending_action=pending_action,
         )
         self._store.add_shipment_event(
@@ -468,7 +470,19 @@ class ConversationEngine:
 
         pin_city = str(pin_info.get("city") or "").strip()
         ndr_city = (conv.ndr_city or "").strip()
-        if pin_city and pin_city.lower() != "unknown" and ndr_city and pin_city.lower() != ndr_city.lower():
+        orig_pin = (conv.ndr_pincode or "").strip()
+        prefix_missing_or_differs = (
+            len(orig_pin) < 3
+            or not orig_pin[:3].isdigit()
+            or cleaned_pin[:3] != orig_pin[:3]
+        )
+        api_city_differs = bool(
+            pin_city
+            and pin_city.lower() != "unknown"
+            and ndr_city
+            and pin_city.lower() != ndr_city.lower()
+        )
+        if prefix_missing_or_differs or api_city_differs or not ndr_city:
             self._store.update_conversation(
                 conv.conversation_id,
                 state=STATE_AWAITING_CITY,
@@ -478,11 +492,11 @@ class ConversationEngine:
                 proposed_pincode=cleaned_pin,
             )
             return STATE_AWAITING_CITY, (
-                f"The pincode {cleaned_pin} maps to a different city than the original order ({ndr_city}). "
-                "Please confirm which city this address is in."
+                f"To make sure we have the right city for pincode {cleaned_pin}, "
+                "which city is this address in?"
             )
 
-        city_to_use = ndr_city or pin_city or "Unknown"
+        city_to_use = ndr_city
         self._store.update_conversation(
             conv.conversation_id,
             state=STATE_AWAITING_CONFIRMATION,

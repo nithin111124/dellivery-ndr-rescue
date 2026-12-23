@@ -198,6 +198,7 @@ class SampleConversationsEnglishTests(unittest.TestCase):
                     "city": city,
                 }
 
+            orig_pin = f"{gold['pincode'][:3]}001" if expected_action == "address_update" and gold.get("pincode") else "400001"
             self.tms_server.ndr_items = [
                 {
                     "ndr_id": f"NDR_{idx}",
@@ -214,7 +215,7 @@ class SampleConversationsEnglishTests(unittest.TestCase):
                     "address": {
                         "line1": "10, Old Street",
                         "city": city,
-                        "pincode": "400001",
+                        "pincode": orig_pin,
                     },
                 }
             ]
@@ -355,3 +356,60 @@ class SampleConversationsEnglishTests(unittest.TestCase):
         self.assertIn("booked", r3["messages"][0]["text"].lower())
         writes = [r.path for r in self.tms_server.requests if r.method == "POST"]
         self.assertEqual(writes, [f"/v1/shipments/{awb}/reattempt"])
+
+
+    def test_pincode_prefix_mismatch_without_api_city_and_missing_orig_pincode_ask_for_city(self) -> None:
+        # 1. TMS pincode endpoint returns NO city field (like real sandbox) and prefix differs: 400 != 560
+        awb1 = "AWB_PREFIX_MISMATCH"
+        self.tms_server.pincodes["560038"] = {"pincode": "560038", "valid": True, "serviceable": True}
+        self.tms_server.ndr_items = [
+            {
+                "ndr_id": "NDR_PM_1",
+                "awb": awb1,
+                "brand": "Wakefit",
+                "status": "open",
+                "attempt_no": 1,
+                "reason_code": "ADDRESS_ISSUE",
+                "customer": {"name": "Neha Verma", "phone": "9833344455", "preferred_language": "en"},
+                "address": {"line1": "10 Old Rd", "city": "Mumbai", "pincode": "400001"},
+            }
+        ]
+        engine = ConversationEngine(
+            tms_client=self.tms_client,
+            store=self.store,
+            llm=GeneralFakeLLM(),
+            now_fn=lambda: FIXED_NOW_UTC,
+        )
+        cid1 = engine.start_conversation(awb=awb1, tms_api_key="pm-key")["conversation_id"]
+        r1 = engine.handle_message(
+            conversation_id=cid1,
+            text="Flat 302, Shanti Apartments, near SBI ATM, pincode 560038",
+        )
+        self.assertIn("which city", r1["messages"][0]["text"].lower())
+        self.assertNotIn("Mumbai", r1["messages"][0]["text"])
+
+        r2 = engine.handle_message(conversation_id=cid1, text="Bengaluru")
+        self.assertIn("Bengaluru - 560038", r2["messages"][0]["text"])
+        self.assertIn("confirm", r2["messages"][0]["text"].lower())
+
+        # 2. Missing original NDR pincode also asks for city before confirming
+        awb2 = "AWB_MISSING_ORIG_PIN"
+        self.tms_server.pincodes["400021"] = {"pincode": "400021", "valid": True, "serviceable": True}
+        self.tms_server.ndr_items = [
+            {
+                "ndr_id": "NDR_PM_2",
+                "awb": awb2,
+                "brand": "Plum",
+                "status": "open",
+                "attempt_no": 1,
+                "reason_code": "ADDRESS_ISSUE",
+                "customer": {"name": "Kiran Rao", "phone": "9844455566", "preferred_language": "en"},
+                "address": {"line1": "10 Old Rd", "city": "Mumbai"},
+            }
+        ]
+        cid2 = engine.start_conversation(awb=awb2, tms_api_key="pm-key")["conversation_id"]
+        r3 = engine.handle_message(
+            conversation_id=cid2,
+            text="Flat 10, Ocean View, near Marine Drive, pincode 400021",
+        )
+        self.assertIn("which city", r3["messages"][0]["text"].lower())

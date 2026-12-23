@@ -35,6 +35,7 @@ class ConversationRecord:
     proposed_pincode: str | None = None
     proposed_rto_reason: str | None = None
     ndr_city: str | None = None
+    ndr_pincode: str | None = None
     idempotency_key: str | None = None
     action_fingerprint: str | None = None
     needs_ops: bool = False
@@ -66,6 +67,7 @@ class AgentStore(Protocol):
         state: str,
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
+        ndr_pincode: str | None = None,
         pending_action: str | None = None,
     ) -> ConversationRecord: ...
     def get_conversation(self, conversation_id: str) -> ConversationRecord | None: ...
@@ -124,6 +126,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     proposed_pincode    TEXT,
     proposed_rto_reason TEXT,
     ndr_city            TEXT,
+    ndr_pincode         TEXT,
     idempotency_key     TEXT,
     action_fingerprint  TEXT,
     needs_ops           INTEGER NOT NULL DEFAULT 0,
@@ -175,6 +178,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     proposed_pincode    TEXT,
     proposed_rto_reason TEXT,
     ndr_city            TEXT,
+    ndr_pincode         TEXT,
     idempotency_key     TEXT,
     action_fingerprint  TEXT,
     needs_ops           BOOLEAN NOT NULL DEFAULT FALSE,
@@ -220,6 +224,7 @@ def _row_to_conv(row: Any) -> ConversationRecord:
         proposed_pincode=row["proposed_pincode"],
         proposed_rto_reason=row["proposed_rto_reason"],
         ndr_city=row["ndr_city"],
+        ndr_pincode=row["ndr_pincode"],
         idempotency_key=row["idempotency_key"],
         action_fingerprint=row["action_fingerprint"],
         needs_ops=bool(row["needs_ops"]),
@@ -269,6 +274,7 @@ class SQLiteAgentStore:
                 ("proposed_pincode", "TEXT"),
                 ("proposed_rto_reason", "TEXT"),
                 ("ndr_city", "TEXT"),
+                ("ndr_pincode", "TEXT"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_def}")
@@ -320,6 +326,7 @@ class SQLiteAgentStore:
         state: str,
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
+        ndr_pincode: str | None = None,
         pending_action: str | None = None,
     ) -> ConversationRecord:
         def _tx() -> ConversationRecord:
@@ -330,8 +337,8 @@ class SQLiteAgentStore:
                     conversation_id, awb, attempt_no, phone_hash, state, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
-                    ndr_city, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, 0, ?, ?)
+                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -342,6 +349,7 @@ class SQLiteAgentStore:
                     reason_code,
                     pending_action,
                     ndr_city,
+                    ndr_pincode,
                     now,
                     now,
                 ),
@@ -515,6 +523,7 @@ class PostgresAgentStore:
                 ("proposed_pincode", "TEXT"),
                 ("proposed_rto_reason", "TEXT"),
                 ("ndr_city", "TEXT"),
+                ("ndr_pincode", "TEXT"),
             ):
                 cur.execute(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
             self._conn.commit()
@@ -564,6 +573,7 @@ class PostgresAgentStore:
         state: str,
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
+        ndr_pincode: str | None = None,
         pending_action: str | None = None,
     ) -> ConversationRecord:
         def _tx(cur) -> ConversationRecord:
@@ -574,8 +584,8 @@ class PostgresAgentStore:
                     conversation_id, awb, attempt_no, phone_hash, state, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
-                    ndr_city, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, NULL, NULL, FALSE, %s, %s)
+                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, %s, %s)
                 """,
                 (
                     conversation_id,
@@ -586,6 +596,7 @@ class PostgresAgentStore:
                     reason_code,
                     pending_action,
                     ndr_city,
+                    ndr_pincode,
                     now,
                     now,
                 ),
