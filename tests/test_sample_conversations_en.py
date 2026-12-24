@@ -314,7 +314,7 @@ class SampleConversationsEnglishTests(unittest.TestCase):
 
         # Now book the re-attempt slot after address update
         r7 = engine.handle_message(conversation_id=cid, text="Tomorrow morning")
-        self.assertIn("2026-12-24", r7["messages"][0]["text"])
+        self.assertIn("Thu, 24 Dec", r7["messages"][0]["text"])
         r8 = engine.handle_message(conversation_id=cid, text="Yes")
         self.assertIn("booked", r8["messages"][0]["text"].lower())
 
@@ -349,7 +349,7 @@ class SampleConversationsEnglishTests(unittest.TestCase):
 
         # Changes mind -> asks for a new slot instead!
         r2 = engine.handle_message(conversation_id=cid, text="Actually, deliver tomorrow evening instead")
-        self.assertIn("2026-12-24", r2["messages"][0]["text"])
+        self.assertIn("Thu, 24 Dec", r2["messages"][0]["text"])
         self.assertIn("evening", r2["messages"][0]["text"])
 
         r3 = engine.handle_message(conversation_id=cid, text="Yes, correct")

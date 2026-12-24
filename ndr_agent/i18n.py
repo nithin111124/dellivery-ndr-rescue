@@ -35,7 +35,7 @@ _HINGLISH_WORDS = frozenset(
 _LOANWORDS = frozenset(
     {
         "address", "delivery", "cod", "pincode", "pin", "landmark", "slot",
-        "morning", "afternoon", "evening", "cancel", "order", "parcel",
+        "morning", "mrng", "afternoon", "aftn", "evening", "evng", "eve", "cancel", "order", "parcel",
         "packet", "shipment", "prepaid", "online", "payment", "link",
         "refund", "discount", "flat", "sector", "road", "street", "near",
         "ok", "okay", "yes", "no", "stop", "please", "pls", "sorry",

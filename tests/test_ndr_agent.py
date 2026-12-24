@@ -142,14 +142,14 @@ class NDRAgentTests(unittest.TestCase):
 
         # Step 1: customer proposes tomorrow evening (2026-12-24, evening)
         r1 = engine.handle_message(conversation_id=cid, text="Deliver tomorrow evening please")
-        self.assertIn("2026-12-24", r1["messages"][0]["text"])
+        self.assertIn("Thu, 24 Dec", r1["messages"][0]["text"])
         self.assertIn("evening", r1["messages"][0]["text"])
         self.assertNotIn("booked", r1["messages"][0]["text"].lower())
         self.assertEqual(len(self._reattempt_requests()), 0)
 
         # Step 2: "Yes but Friday" -> NOT a clear yes; updates date to 2026-12-25 and asks again
         r2 = engine.handle_message(conversation_id=cid, text="Yes but Friday")
-        self.assertIn("2026-12-25", r2["messages"][0]["text"])
+        self.assertIn("Fri, 25 Dec", r2["messages"][0]["text"])
         self.assertIn("confirm", r2["messages"][0]["text"].lower())
         self.assertNotIn("booked", r2["messages"][0]["text"].lower())
         self.assertEqual(len(self._reattempt_requests()), 0)
@@ -157,7 +157,7 @@ class NDRAgentTests(unittest.TestCase):
         # Step 3: clear "yes" -> writes to TMS with attempt_no=2 from NDR event -> says booked
         r3 = engine.handle_message(conversation_id=cid, text="Yes")
         self.assertIn("booked", r3["messages"][0]["text"].lower())
-        self.assertIn("2026-12-25", r3["messages"][0]["text"])
+        self.assertIn("Fri, 25 Dec", r3["messages"][0]["text"])
         self.assertEqual(len(self._reattempt_requests()), 1)
 
         # Verify Idempotency-Key saved in SQLite and attempt_no=2 used
@@ -333,7 +333,7 @@ class NDRAgentTests(unittest.TestCase):
                 json={"text": "Tomorrow evening please"},
             )
             self.assertEqual(r_msg1.status_code, 200)
-            self.assertIn("2026-12-24", r_msg1.json()["messages"][0]["text"])
+            self.assertIn("Thu, 24 Dec", r_msg1.json()["messages"][0]["text"])
 
             r_msg2 = client.post(
                 f"/api/eval/conversations/{cid}/messages",
@@ -466,3 +466,120 @@ class NDRAgentTests(unittest.TestCase):
                 headers={"X-Ops-Password": "ops-secret-pass"},
             )
             self.assertEqual(r_ok_hdr.status_code, 200)
+
+    def test_slot_abbreviations_evng_eve_mrng_aftn_and_localized_display_dates(self) -> None:
+        from ndr_agent.dates import format_display_date
+        from ndr_agent.llm import LLMExtractionError
+
+        # Localized date formatting
+        self.assertEqual(format_display_date("2026-12-24", "en"), "Thu, 24 Dec")
+        self.assertEqual(format_display_date("2026-12-24", "hinglish"), "Thu, 24 Dec")
+        self.assertEqual(format_display_date("2026-12-24", "hi"), "गुरु, 24 दिस")
+        self.assertEqual(format_display_date("2026-12-24", "ta"), "வியாழன், 24 டிச")
+
+        class _FailingLLM:
+            def extract(self, masked_text: str, *, state: str, proposed_date=None, proposed_slot=None):
+                raise LLMExtractionError("simulated down")
+
+        engine = ConversationEngine(
+            tms_client=self.tms_client,
+            store=self.store,
+            llm=_FailingLLM(),
+            now_fn=lambda: FIXED_NOW_UTC,
+        )
+        for text, expected_slot in [
+            ("Evng", "evening"),
+            ("eve", "evening"),
+            ("mrng", "morning"),
+            ("aftn", "afternoon"),
+        ]:
+            start = engine.start_conversation(awb="AWB_EN_1", tms_api_key="k-abbr")
+            cid = start["conversation_id"]
+            r1 = engine.handle_message(conversation_id=cid, text=text)
+            reply = r1["messages"][0]["text"]
+            self.assertIn(expected_slot, reply)
+            self.assertNotIn("couldn't process", reply.lower())
+
+        # Negated abbreviation must NOT guess a slot
+        start_neg = engine.start_conversation(awb="AWB_EN_1", tms_api_key="k-abbr-neg")
+        r_neg = engine.handle_message(conversation_id=start_neg["conversation_id"], text="not evng")
+        self.assertIn("couldn't process", r_neg["messages"][0]["text"].lower())
+
+        # Also works when LLM succeeds but returns slot=None
+        class _NullSlotLLM:
+            def extract(self, masked_text: str, *, state: str, proposed_date=None, proposed_slot=None):
+                return ExtractionResult(intent="provide_slot", day_offset=1, slot=None)
+
+        engine2 = ConversationEngine(
+            tms_client=self.tms_client,
+            store=self.store,
+            llm=_NullSlotLLM(),
+            now_fn=lambda: FIXED_NOW_UTC,
+        )
+        s2 = engine2.start_conversation(awb="AWB_EN_1", tms_api_key="k-abbr2")
+        r2 = engine2.handle_message(conversation_id=s2["conversation_id"], text="tomorrow evng")
+        self.assertIn("Thu, 24 Dec", r2["messages"][0]["text"])
+        self.assertIn("evening", r2["messages"][0]["text"])
+
+    def test_llm_fallback_model_only_on_429_5xx_or_timeout(self) -> None:
+        import json as _json
+        import httpx
+        from ndr_agent.llm import GeminiExtractor, LLMExtractionError
+
+        def _ok_resp(intent: str = "provide_slot", slot: str = "evening") -> httpx.Response:
+            body = {
+                "candidates": [
+                    {"content": {"parts": [{"text": _json.dumps({"intent": intent, "day_offset": 1, "slot": slot})}]}}
+                ]
+            }
+            return httpx.Response(200, json=body)
+
+        for trigger in ("429", "503", "timeout"):
+            calls: list[str] = []
+
+            def handler(request: httpx.Request, _t: str = trigger, _calls: list[str] = calls) -> httpx.Response:
+                _calls.append(request.url.path)
+                if "primary-m" in request.url.path:
+                    if _t == "429":
+                        return httpx.Response(429, json={"error": "rate"})
+                    if _t == "503":
+                        return httpx.Response(503, json={"error": "down"})
+                    raise httpx.ReadTimeout("timed out")
+                return _ok_resp()
+
+            ext = GeminiExtractor(
+                api_key="test-key",
+                model="primary-m",
+                fallback_model="fallback-m",
+                max_retries=0,
+                transport=httpx.MockTransport(handler),
+            )
+            res = ext.extract("tomorrow [PHONE_1]", state="AWAITING_SLOT")
+            self.assertEqual(res.intent, "provide_slot")
+            self.assertEqual(res.day_offset, 1)
+            self.assertEqual(res.slot, "evening")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("primary-m", calls[0])
+            self.assertIn("fallback-m", calls[1])
+
+        # Non-429 4xx (e.g. 400) and invalid JSON must NOT trigger fallback_model
+        for bad_mode in ("400", "bad_json"):
+            calls_no_fb: list[str] = []
+
+            def handler_no_fb(request: httpx.Request, _m: str = bad_mode, _c: list[str] = calls_no_fb) -> httpx.Response:
+                _c.append(request.url.path)
+                if _m == "400":
+                    return httpx.Response(400, json={"error": "bad request"})
+                return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "not-json"}]}}]})
+
+            ext_no_fb = GeminiExtractor(
+                api_key="test-key",
+                model="primary-m",
+                fallback_model="fallback-m",
+                max_retries=0,
+                transport=httpx.MockTransport(handler_no_fb),
+            )
+            with self.assertRaises(LLMExtractionError):
+                ext_no_fb.extract("hello", state="AWAITING_SLOT")
+            self.assertEqual(len(calls_no_fb), 1)
+            self.assertIn("primary-m", calls_no_fb[0])

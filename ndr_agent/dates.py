@@ -8,6 +8,26 @@ from .templates import render_template
 
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 
+_WD_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MON_EN = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_WD_HI = ("सोम", "मंगल", "बुध", "गुरु", "शुक्र", "शनि", "रवि")
+_MON_HI = ("जन", "फर", "मार्च", "अप्रैल", "मई", "जून", "जुल", "अग", "सित", "अक्टू", "नव", "दिस")
+_WD_TA = ("திங்கள்", "செவ்வாய்", "புதன்", "வியாழன்", "வெள்ளி", "சனி", "ஞாயிறு")
+_MON_TA = ("ஜன", "பிப்", "மார்ச்", "ஏப்", "மே", "ஜூன்", "ஜூலை", "ஆக", "செப்", "அக்", "நவ", "டிச")
+
+
+def format_display_date(iso_date: str, lang: str = "en") -> str:
+    """Format YYYY-MM-DD as 'Thu, 24 Dec' (localized per language)."""
+    try:
+        d = date.fromisoformat(iso_date)
+    except (TypeError, ValueError):
+        return iso_date
+    if lang == "hi":
+        return f"{_WD_HI[d.weekday()]}, {d.day} {_MON_HI[d.month - 1]}"
+    if lang == "ta":
+        return f"{_WD_TA[d.weekday()]}, {d.day} {_MON_TA[d.month - 1]}"
+    return f"{_WD_EN[d.weekday()]}, {d.day} {_MON_EN[d.month - 1]}"
+
 _WEEKDAYS = {
     "monday": 0,
     "mon": 0,
@@ -76,9 +96,9 @@ def resolve_relative_date_ist(
             render_template(
                 lang,
                 "invalid_sunday",
-                date=target.isoformat(),
-                today=today_ist.isoformat(),
-                max_date=max_date_ist.isoformat(),
+                date=format_display_date(target.isoformat(), lang),
+                today=format_display_date(today_ist.isoformat(), lang),
+                max_date=format_display_date(max_date_ist.isoformat(), lang),
             ),
         )
 
@@ -88,9 +108,9 @@ def resolve_relative_date_ist(
             render_template(
                 lang,
                 "invalid_date_range",
-                date=target.isoformat(),
-                today=today_ist.isoformat(),
-                max_date=max_date_ist.isoformat(),
+                date=format_display_date(target.isoformat(), lang),
+                today=format_display_date(today_ist.isoformat(), lang),
+                max_date=format_display_date(max_date_ist.isoformat(), lang),
             ),
         )
 

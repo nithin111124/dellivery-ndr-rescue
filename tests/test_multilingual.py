@@ -124,7 +124,7 @@ class MultilingualTests(unittest.TestCase):
 
         # Follow up with Hinglish "parso shaam" -> switches to hinglish, then "haan"
         r3 = engine.handle_message(conversation_id=cid, text="parso shaam ko bhej do")
-        self.assertIn("2026-12-25", r3["messages"][0]["text"])
+        self.assertIn("Fri, 25 Dec", r3["messages"][0]["text"])
         r4 = engine.handle_message(conversation_id=cid, text="haan")
         self.assertEqual(self.store.get_conversation(cid).state, STATE_CONFIRMED)
 
@@ -147,7 +147,7 @@ class MultilingualTests(unittest.TestCase):
         cid = engine.start_conversation(awb=awb, tms_api_key="k2")["conversation_id"]
 
         r1 = engine.handle_message(conversation_id=cid, text="Don't stop the delivery, நாளை காலை வாருங்கள்")
-        self.assertIn("2026-12-24", r1["messages"][0]["text"])
+        self.assertIn("வியாழன், 24 டிச", r1["messages"][0]["text"])
         r2 = engine.handle_message(conversation_id=cid, text="சரி")
         self.assertEqual(self.store.get_conversation(cid).state, STATE_CONFIRMED)
 

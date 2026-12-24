@@ -20,7 +20,7 @@ from .address_parser import (
     looks_like_pincode_correction,
     parse_address_fields,
 )
-from .dates import resolve_relative_date_ist
+from .dates import format_display_date, resolve_relative_date_ist
 from .i18n import detect_language_update, normalize_preferred_language
 from .llm import ExtractionResult, LLMExtractionError, LLMExtractor, LLMRateLimitError
 from .pii import PIIMasker, hash_phone, normalize_digits
@@ -87,6 +87,19 @@ _NEGATION_RE = re.compile(
 _FALLBACK_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
+def _detect_unambiguous_slots(text: str) -> set[str]:
+    """Detect morning/afternoon/evening (including mrng/aftn/evng/eve) in code."""
+    low = text.lower()
+    slots_found: set[str] = set()
+    if re.search(r"\b(?:morning|mrng|subah)\b", low) or "सुबह" in text or "காலை" in text:
+        slots_found.add("morning")
+    if re.search(r"\b(?:afternoon|aftn|dopahar|dopehar)\b", low) or "दोपहर" in text or "மதியம்" in text:
+        slots_found.add("afternoon")
+    if re.search(r"\b(?:evening|evng|eve|shaam|sham)\b", low) or "शाम" in text or "மாலை" in text:
+        slots_found.add("evening")
+    return slots_found
+
+
 def _unambiguous_fallback_extract(text: str) -> ExtractionResult | None:
     """Deterministic fallback when Gemini is unavailable; acts ONLY on unambiguous replies."""
     if not text or not text.strip():
@@ -108,13 +121,7 @@ def _unambiguous_fallback_extract(text: str) -> ExtractionResult | None:
             days_found.add((None, wd))
 
     # Detect slots
-    slots_found: set[str] = set()
-    if re.search(r"\bmorning\b|\bsubah\b", low) or "सुबह" in text or "காலை" in text:
-        slots_found.add("morning")
-    if re.search(r"\bafternoon\b|\bdopahar\b|\bdopehar\b", low) or "दोपहर" in text or "மதியம்" in text:
-        slots_found.add("afternoon")
-    if re.search(r"\bevening\b|\bshaam\b|\bsham\b", low) or "शाम" in text or "மாலை" in text:
-        slots_found.add("evening")
+    slots_found = _detect_unambiguous_slots(text)
 
     # Ambiguous if two different dates or two different slots appear
     if len(days_found) > 1 or len(slots_found) > 1:
@@ -491,7 +498,12 @@ class ConversationEngine:
             assert err_reply is not None
             return err_reply
         self._store.update_conversation(conv.conversation_id, state=STATE_CONFIRMED)
-        return render_template(lang, "booked", date=conv.proposed_date, slot=conv.proposed_slot)
+        return render_template(
+            lang,
+            "booked",
+            date=format_display_date(conv.proposed_date, lang),
+            slot=conv.proposed_slot,
+        )
 
     def _validate_pincode_and_city(
         self,
@@ -657,7 +669,12 @@ class ConversationEngine:
                 elif conv.pending_action == ACTION_RTO:
                     reply = render_template(lang, "already_rto")
                 else:
-                    reply = render_template(lang, "already_booked", date=conv.proposed_date, slot=conv.proposed_slot)
+                    reply = render_template(
+                        lang,
+                        "already_booked",
+                        date=format_display_date(conv.proposed_date or "", lang),
+                        slot=conv.proposed_slot,
+                    )
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
@@ -904,6 +921,21 @@ class ConversationEngine:
                     self._store.add_message(conversation_id, "assistant", reply)
                     return {"messages": [{"text": reply}]}
 
+            if (
+                extracted.slot is None
+                and extracted.intent in ("provide_slot", "question", "change_or_condition")
+                and not _NEGATION_RE.search(text or "")
+            ):
+                code_slots = _detect_unambiguous_slots(text or "")
+                if len(code_slots) == 1:
+                    extracted = ExtractionResult(
+                        intent="provide_slot" if extracted.intent == "question" else extracted.intent,
+                        day_offset=extracted.day_offset,
+                        weekday=extracted.weekday,
+                        slot=next(iter(code_slots)),
+                        has_condition=extracted.has_condition,
+                    )
+
             if extracted.intent == "abuse":
                 reply = self._close_politely(conv)
                 self._store.add_message(conversation_id, "assistant", reply)
@@ -1025,7 +1057,12 @@ class ConversationEngine:
                     {"date": updated_date, "slot": updated_slot},
                     conversation_id=conversation_id,
                 )
-                reply = render_template(lang, "confirm_reattempt", date=updated_date, slot=updated_slot)
+                reply = render_template(
+                    lang,
+                    "confirm_reattempt",
+                    date=format_display_date(updated_date, lang),
+                    slot=updated_slot,
+                )
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
@@ -1038,7 +1075,7 @@ class ConversationEngine:
                     proposed_slot=updated_slot,
                 )
             if updated_date and not updated_slot:
-                reply = render_template(lang, "ask_slot_only", date=updated_date)
+                reply = render_template(lang, "ask_slot_only", date=format_display_date(updated_date, lang))
             elif updated_slot and not updated_date:
                 reply = render_template(lang, "ask_date_only", slot=updated_slot)
             elif conv.state == STATE_AWAITING_REFUSAL_CHOICE:

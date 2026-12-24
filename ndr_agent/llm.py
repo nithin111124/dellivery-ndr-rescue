@@ -120,6 +120,7 @@ class GeminiExtractor:
         api_key: str | None = None,
         *,
         model: str | None = None,
+        fallback_model: str | None = None,
         timeout: float = 10.0,
         max_retries: int = 2,
         transport: httpx.BaseTransport | None = None,
@@ -131,6 +132,9 @@ class GeminiExtractor:
         )
         self._api_key = key.strip()
         self._model = (model or os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+        fb = fallback_model if fallback_model is not None else (os.environ.get("LLM_FALLBACK_MODEL") or "")
+        fb_clean = fb.strip()
+        self._fallback_model = fb_clean if (fb_clean and fb_clean != self._model) else None
         self._timeout = float(timeout)
         self._max_retries = int(max_retries)
         self._http = httpx.Client(timeout=self._timeout, transport=transport)
@@ -158,9 +162,17 @@ class GeminiExtractor:
             },
             ensure_ascii=False,
         )
+        try:
+            return self._call_model(self._model, user_prompt)
+        except _FallbackEligibleError as exc:
+            if self._fallback_model:
+                return self._call_model(self._fallback_model, user_prompt)
+            raise exc.cause from exc.cause
+
+    def _call_model(self, model_name: str, user_prompt: str) -> ExtractionResult:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._model}:generateContent"
+            f"{model_name}:generateContent"
         )
         payload = {
             "system_instruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
@@ -194,9 +206,24 @@ class GeminiExtractor:
                 if attempt < self._max_retries and not isinstance(exc, httpx.HTTPStatusError):
                     time.sleep((2.0 ** attempt) * 1.0)
                     continue
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
-                    raise LLMRateLimitError("Gemini rate limit / quota exceeded (429)") from exc
+                if isinstance(exc, httpx.HTTPStatusError):
+                    status = exc.response.status_code
+                    if status == 429:
+                        raise _FallbackEligibleError(LLMRateLimitError("Gemini rate limit / quota exceeded (429)")) from exc
+                    if status >= 500:
+                        raise _FallbackEligibleError(LLMExtractionError(f"Gemini server error ({status})")) from exc
+                    raise LLMExtractionError(f"Gemini request failed: HTTPStatusError") from exc
+                if isinstance(exc, httpx.TimeoutException):
+                    raise _FallbackEligibleError(LLMExtractionError(f"Gemini request timed out: {type(exc).__name__}")) from exc
                 raise LLMExtractionError(f"Gemini request failed: {type(exc).__name__}") from exc
             except (KeyError, IndexError, TypeError, ValueError) as exc:
                 raise LLMExtractionError(f"Invalid Gemini response format: {type(exc).__name__}") from exc
         raise LLMExtractionError("Gemini request failed after retries")
+
+
+class _FallbackEligibleError(Exception):
+    """Internal wrapper for 429, 5xx, or timeout errors eligible for LLM_FALLBACK_MODEL."""
+
+    def __init__(self, cause: LLMExtractionError) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
