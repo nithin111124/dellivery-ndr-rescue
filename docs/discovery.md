@@ -22,16 +22,16 @@ About **18%** of COD shipments fail on the first attempt (NDR). The 40-person Gu
 ## 4. Scope & Non-Scope
 
 ### In Scope — Built Now
-- `CUSTOMER_NOT_REACHABLE` flow in **English**: collect relative date + slot, validate IST today–3 days (no Sundays), repeat back, and write to TMS only after a clear `"yes"`.
-- Pre-LLM `STOP` check, TMS `opt-out` call, and hashed-phone blocking of future chats.
-- PII masking (phone, name, address) before any LLM call or log; Gemini restricted to intent/date/slot extraction.
-- Resilient TMS client (`30 req/min`, `Retry-After` on `429`, `5xx`/timeout backoff, paginated NDR list, pre-send `Idempotency-Key` in SQLite/Postgres, `UNKNOWN` timeline/retry check + ops flag).
-- Shipment timeline endpoint (`OPS_PASSWORD`-protected) and `/api/eval/*` web chat hooks (`EVAL_HOOKS_ENABLED`).
+- **All 5 NDR flows:** `CUSTOMER_NOT_REACHABLE`, `FUTURE_DELIVERY_REQUESTED`, `ADDRESS_ISSUE` (house/street, landmark, TMS `valid` + `serviceable` pincode check, city mismatch prompt, plus follow-up slot), `CUSTOMER_REFUSED` (confirm once before RTO), and `COD_NOT_READY` (prepaid link or new slot).
+- **4 languages with fixed templates:** English, Hindi (Devanagari), Hinglish, and Tamil, with localized dates (`Thu, 24 Dec`) and localized slot labels (`subah`/`सुबह`/`காலை`), polite close on abuse, and off-topic redirect.
+- **Safety & validation:** Pre-LLM `STOP` check + hashed-phone opt-out, PII masking before LLM/logs, IST date rules (today–3 days, no Sundays), clear-yes confirmation before any TMS write, `LLM_FALLBACK_MODEL` on `429`/`5xx`/timeout, and deterministic fallback for unambiguous replies.
+- **Resilient TMS client:** `30 req/min` per key, `Retry-After` on `429`, `5xx`/timeout backoff, paginated NDR list, pre-send `Idempotency-Key` in SQLite/Postgres, and `UNKNOWN` recovery via timeline/retry + ops flag.
+- **Automatic outreach & Web Chat:** Background NDR polling with persistent page cursor (`AUTO_OUTREACH`), 2-hour reminder + 2-hour ops handoff, and mobile-friendly `/c/{chat_token}` web chat.
+- **Ops Dashboard (`/ops`):** `OPS_PASSWORD`-protected (`HttpOnly`/`Secure`/`SameSite=Strict` cookie + failed-login rate limit), `"Needs attention"` filter first, conversation view, takeover/release/reply, IST shipment timeline, and timeline-based metrics (showing `re-attempt scheduled` separately from `rescued`, actual Gemini token cost estimates, and `"Not available from sandbox"` for delivery status).
 
-### In Scope — Planned by 27 Dec
-- Remaining NDR flows: `ADDRESS_ISSUE` (house no., landmark, TMS pincode check), `COD_NOT_READY` (prepaid link), `FUTURE_DELIVERY_REQUESTED`, and `CUSTOMER_REFUSED` (RTO).
-- Hindi, Hinglish, and Tamil support; polite close on abuse; off-topic redirect.
-- 30-min NDR polling, automated 2-hour reminder + ops handoff, and ops dashboard UI with live chat takeover & cost-per-rescue tracking.
+### In Scope — Planned (Post-Sandbox / Production)
+- **Live delivery outcome sync:** Measure `Rescued %` and `Cost per rescue` once connected to production TMS `"delivered"` status events (not emitted by sandbox).
+- **Held-out evaluation:** Measure accuracy on unseen pilot conversations (outside `sample_conversations.jsonl` used during development).
 
 ### Non-Scope (Out of Scope)
 - **Voice calls** (no automated or outbound calling).
@@ -42,15 +42,15 @@ About **18%** of COD shipments fail on the first attempt (NDR). The 40-person Gu
 ## 5. Risks & Fixes
 | Risk | Fix |
 | :--- | :--- |
-| **AI misunderstands a reply & books wrong slot** | Repeat date and slot back and require a clear `"yes"` before writing; ops can take over *(planned)*. |
-| **Flaky TMS (`5xx`), `30 req/min` limit, dropped webhooks** | Poll `GET /v1/ndr` (`50`/page); enforce `30 req/min` per key, obey `Retry-After`, retry `5xx`/timeouts with backoff. |
+| **AI misunderstands a reply & books wrong slot** | Repeat date and slot back and require a clear `"yes"` before writing; ops can take over in `/ops`. |
+| **Flaky TMS (`5xx`), `30 req/min` limit, dropped webhooks** | Poll `GET /v1/ndr` (`50`/page) with saved cursor; enforce `30 req/min` per key (live chats first), obey `Retry-After`, retry `5xx`/timeouts with backoff. |
 | **Double-booking couriers on retries** | Persist `Idempotency-Key` in SQLite/Postgres *before* sending; mark lost writes `UNKNOWN` until confirmed via timeline or retry. |
-| **Bad / unserviceable pincodes** | Check `GET /v1/pincodes/{pincode}` before writing address updates *(planned)*. |
-| **PII in third-party AI logs** | Mask phones, names, and addresses before LLM calls/logs; store only hashed phones. |
+| **Bad / unserviceable pincodes** | Check `GET /v1/pincodes/{pincode}` (`valid` + `serviceable`) and ask for city if pincode prefix differs before writing. |
+| **PII in third-party AI logs** | Mask phones, names, and addresses before LLM calls/logs; store only hashed phones; never show full phones in `/ops`. |
 | **AI promising discounts/refunds** | LLM extracts fields only; Python code controls all rules and replies. |
 | **Messaging opted-out customers** | Check `STOP` in code before LLM, call TMS `opt-out`, and block by hashed phone. |
 
 ## 6. Assumptions
 - **Reminder timing (assumptions):** Wait **2 hours** *(assumption)* after initial outreach, send **one** reminder, wait another **2 hours** *(assumption)*, then hand off to the ops team.
-- **Web chat instead of real WhatsApp:** Pilot chats run via web chat / `/api/eval/*` rather than live WhatsApp Business API.
-- **Sandbox parity:** Sandbox TMS endpoints, limits, and `Idempotency-Key` behavior match the pilot TMS.
+- **Web chat instead of real WhatsApp:** Pilot chats run via `/c/{chat_token}` web chat rather than live WhatsApp Business API.
+- **Sandbox parity:** Sandbox TMS endpoints, limits, and `Idempotency-Key` behavior match the pilot TMS (except final `"delivered"` status, which the sandbox does not simulate).
