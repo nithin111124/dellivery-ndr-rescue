@@ -242,3 +242,59 @@ class OpsDashboardTests(unittest.TestCase):
         self.assertEqual([c.awb for c in resolved_list], ["AWB_M1"])
         abusive_list = self.store.list_conversations(filter_mode="abusive_closed")
         self.assertEqual([c.awb for c in abusive_list], ["AWB_M3"])
+
+    def test_ops_live_polling_endpoint_and_ui_safety_without_tms_or_llm(self) -> None:
+        class _FailIfCalledLLM:
+            def extract(self, *args, **kwargs):
+                raise AssertionError("LLM must not be called during ops polling")
+
+        engine = ConversationEngine(
+            tms_client=self.tms_client,
+            store=self.store,
+            llm=_FailIfCalledLLM(),
+            now_fn=lambda: FIXED_NOW_UTC,
+        )
+        self.tms_server.ndr_items = [
+            {
+                "ndr_id": "NDR_LIVE_1",
+                "awb": "AWB_LIVE_1",
+                "brand": "boAt",
+                "status": "open",
+                "attempt_no": 1,
+                "reason_code": "CUSTOMER_NOT_REACHABLE",
+                "customer": {"name": "Asha", "phone": "9876500001", "preferred_language": "en"},
+                "address": {"line1": "12 MG Road", "city": "Mumbai", "pincode": "400001"},
+            }
+        ]
+        cid = engine.start_conversation(awb="AWB_LIVE_1", tms_api_key="k-live")["conversation_id"]
+        self.store.update_conversation(cid, needs_ops=True)
+
+        app = create_app(engine=engine, store=self.store, ops_password="secret-ops-pass")
+        with TestClient(app, base_url="https://testserver") as client:
+            # Unauthenticated poll -> 401
+            self.assertEqual(client.get(f"/api/ops/conversations/{cid}/live").status_code, 401)
+
+            # Sign in
+            r_login = client.post("/ops/login", data={"password": "secret-ops-pass"}, follow_redirects=False)
+            self.assertEqual(r_login.status_code, 303)
+
+            # Dashboard page includes 3s polling, scroll check, textContent escaping, and session-expired prompt
+            r_dash = client.get("/ops")
+            self.assertEqual(r_dash.status_code, 200)
+            self.assertIn("3000", r_dash.text)
+            self.assertIn("isNearBottom", r_dash.text)
+            self.assertIn("ops-session-expired", r_dash.text)
+            self.assertIn("textContent", r_dash.text)
+
+            # Simulate a new customer message arriving while ops has the conversation open
+            self.store.add_message(cid, "customer", "Hello <script>alert(1)</script>")
+            self.store.add_shipment_event("AWB_LIVE_1", "customer_message", {"state": "AWAITING_SLOT"}, conversation_id=cid)
+
+            self.tms_server.requests.clear()
+            r_live = client.get(f"/api/ops/conversations/{cid}/live")
+            self.assertEqual(r_live.status_code, 200)
+            self.assertEqual(len(self.tms_server.requests), 0)
+            data = r_live.json()
+            self.assertEqual(data["awb"], "AWB_LIVE_1")
+            self.assertEqual(data["messages"][-1]["content"], "Hello <script>alert(1)</script>")
+            self.assertTrue(any("IST" in ev["created_at_ist"] for ev in data["timeline"]))

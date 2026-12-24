@@ -22,7 +22,7 @@ from .engine import (
     MissingSessionKeyError,
     OptedOutCustomerError,
 )
-from .ops_dashboard import render_ops_dashboard_html, render_ops_login_html
+from .ops_dashboard import format_ist_ts, render_ops_dashboard_html, render_ops_login_html
 from .storage import AgentStore
 from .web_chat import render_web_chat_html
 
@@ -245,6 +245,33 @@ def create_app(
         store.add_message(conversation_id, "ops", cleaned)
         store.add_shipment_event(conv.awb, "ops_message_sent", {}, conversation_id=conversation_id)
         return {"conversation_id": conversation_id, "human_takeover": True, "messages": [{"role": "ops", "content": cleaned}]}
+
+    @app.get("/api/ops/conversations/{conversation_id}/live", dependencies=[Depends(require_ops_auth)])
+    def ops_conversation_live(conversation_id: str) -> dict[str, Any]:
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        messages = store.list_messages(conversation_id)
+        timeline = store.get_shipment_timeline(conv.awb)
+        return {
+            "conversation_id": conv.conversation_id,
+            "awb": conv.awb,
+            "state": conv.state,
+            "reason_code": conv.reason_code,
+            "language": conv.language,
+            "needs_ops": conv.needs_ops,
+            "human_takeover": conv.human_takeover,
+            "messages": messages,
+            "timeline": [
+                {
+                    "id": e.id,
+                    "event_type": e.event_type,
+                    "details": e.details,
+                    "created_at_ist": format_ist_ts(e.created_at),
+                }
+                for e in timeline
+            ],
+        }
 
     @app.get("/api/ops/dashboard", dependencies=[Depends(require_ops_auth)])
     def ops_dashboard_data(

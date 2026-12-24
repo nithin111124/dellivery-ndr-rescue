@@ -15,7 +15,7 @@ def _esc(val: Any) -> str:
     return html.escape("" if val is None else str(val), quote=True)
 
 
-def _format_ist_ts(iso_ts: str | None) -> str:
+def format_ist_ts(iso_ts: str | None) -> str:
     if not iso_ts:
         return ""
     try:
@@ -25,6 +25,9 @@ def _format_ist_ts(iso_ts: str | None) -> str:
         return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     except ValueError:
         return str(iso_ts)
+
+
+_format_ist_ts = format_ist_ts
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -141,11 +144,14 @@ def render_ops_dashboard_html(
             for e in timeline
         )
         detail_html = f"""
-        <div class="panel">
+        <div class="panel" id="ops-detail-panel" data-cid="{_esc(selected_conv.conversation_id)}">
+          <div id="ops-session-expired" class="err-banner" style="display:none;">
+            Session expired. <a href="/ops">Sign in again</a> to resume live updates and actions.
+          </div>
           <div class="detail-head">
             <div>
               <h2>AWB {_esc(selected_conv.awb)} (Attempt {_esc(selected_conv.attempt_no)})</h2>
-              <div class="muted">State: {_esc(selected_conv.state)} | Reason: {_esc(selected_conv.reason_code)} | Lang: {_esc(selected_conv.language)} | {chat_link_html}</div>
+              <div class="muted"><span id="ops-conv-state">State: {_esc(selected_conv.state)} | Reason: {_esc(selected_conv.reason_code)} | Lang: {_esc(selected_conv.language)} | Takeover: {"Yes" if selected_conv.human_takeover else "No"}</span> | {chat_link_html}</div>
             </div>
             <div class="actions">
               <button onclick="opsAction('{_esc(selected_conv.conversation_id)}', 'takeover')">Take Over</button>
@@ -155,7 +161,7 @@ def render_ops_dashboard_html(
           <div class="split">
             <div>
               <h3>Conversation</h3>
-              <div class="thread">{msgs_html or '<div class="muted">No messages</div>'}</div>
+              <div id="ops-thread" class="thread">{msgs_html or '<div class="muted">No messages</div>'}</div>
               <form class="reply-form" onsubmit="return sendOpsReply(event, '{_esc(selected_conv.conversation_id)}')">
                 <input id="ops-reply-text" type="text" placeholder="Type ops reply..." maxlength="1000" required />
                 <button type="submit">Send Reply</button>
@@ -163,7 +169,7 @@ def render_ops_dashboard_html(
             </div>
             <div>
               <h3>Shipment Timeline</h3>
-              <div class="timeline">{timeline_html or '<div class="muted">No timeline events</div>'}</div>
+              <div id="ops-timeline" class="timeline">{timeline_html or '<div class="muted">No timeline events</div>'}</div>
             </div>
           </div>
         </div>"""
@@ -214,6 +220,7 @@ def render_ops_dashboard_html(
     .muted {{ color: #6b7280; font-size: 12px; }}
     .search-form {{ display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }}
     .search-form input, .search-form select {{ padding: 5px 8px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; }}
+    .err-banner {{ background: #fee2e2; color: #991b1b; padding: 10px 12px; border-radius: 6px; font-size: 13px; margin-bottom: 12px; }}
   </style>
 </head>
 <body>
@@ -269,9 +276,106 @@ def render_ops_dashboard_html(
     {detail_html}
   </div>
   <script>
+    let pollTimer = null;
+    function showSessionExpired() {{
+      if (pollTimer) {{
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }}
+      const banner = document.getElementById('ops-session-expired');
+      if (banner) banner.style.display = 'block';
+    }}
+    function isNearBottom(el) {{
+      return (el.scrollHeight - el.scrollTop - el.clientHeight) < 24;
+    }}
+    function renderMessages(messages) {{
+      const thread = document.getElementById('ops-thread');
+      if (!thread) return;
+      const keepBottom = isNearBottom(thread);
+      const prevTop = thread.scrollTop;
+      thread.textContent = '';
+      if (!messages || messages.length === 0) {{
+        const empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.textContent = 'No messages';
+        thread.appendChild(empty);
+      }} else {{
+        for (const m of messages) {{
+          const box = document.createElement('div');
+          const role = String(m.role || 'assistant');
+          box.className = 'msg ' + role;
+          const roleEl = document.createElement('div');
+          roleEl.className = 'role';
+          roleEl.textContent = role;
+          const bodyEl = document.createElement('div');
+          bodyEl.textContent = String(m.content || '');
+          box.appendChild(roleEl);
+          box.appendChild(bodyEl);
+          thread.appendChild(box);
+        }}
+      }}
+      if (keepBottom) thread.scrollTop = thread.scrollHeight;
+      else thread.scrollTop = prevTop;
+    }}
+    function renderTimeline(events) {{
+      const tl = document.getElementById('ops-timeline');
+      if (!tl) return;
+      const keepBottom = isNearBottom(tl);
+      const prevTop = tl.scrollTop;
+      tl.textContent = '';
+      if (!events || events.length === 0) {{
+        const empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.textContent = 'No timeline events';
+        tl.appendChild(empty);
+      }} else {{
+        for (const e of events) {{
+          const row = document.createElement('div');
+          row.className = 'ev';
+          const title = document.createElement('strong');
+          title.textContent = String(e.event_type || '');
+          const ts = document.createElement('span');
+          ts.className = 'muted';
+          ts.textContent = ' ' + String(e.created_at_ist || '');
+          const details = document.createElement('div');
+          details.className = 'muted';
+          details.textContent = JSON.stringify(e.details || {{}});
+          row.appendChild(title);
+          row.appendChild(ts);
+          row.appendChild(details);
+          tl.appendChild(row);
+        }}
+      }}
+      if (keepBottom) tl.scrollTop = tl.scrollHeight;
+      else tl.scrollTop = prevTop;
+    }}
+    async function pollSelectedConversation(cid) {{
+      try {{
+        const res = await fetch('/api/ops/conversations/' + encodeURIComponent(cid) + '/live');
+        if (res.status === 401 || res.status === 403) {{
+          showSessionExpired();
+          return;
+        }}
+        if (!res.ok) return;
+        const data = await res.json();
+        const stateEl = document.getElementById('ops-conv-state');
+        if (stateEl) {{
+          stateEl.textContent =
+            'State: ' + String(data.state || '') +
+            ' | Reason: ' + String(data.reason_code || '') +
+            ' | Lang: ' + String(data.language || '') +
+            ' | Takeover: ' + (data.human_takeover ? 'Yes' : 'No');
+        }}
+        renderMessages(data.messages);
+        renderTimeline(data.timeline);
+      }} catch (_err) {{
+        // Ignore transient network errors; next 3s tick retries.
+      }}
+    }}
     async function opsAction(cid, action) {{
       const res = await fetch('/api/ops/conversations/' + encodeURIComponent(cid) + '/' + action, {{ method: 'POST' }});
-      if (res.ok) window.location.reload();
+      if (res.status === 401 || res.status === 403) {{ showSessionExpired(); return; }}
+      if (res.ok) await pollSelectedConversation(cid);
       else alert('Action failed: ' + res.status);
     }}
     async function sendOpsReply(e, cid) {{
@@ -284,10 +388,22 @@ def render_ops_dashboard_html(
         headers: {{ 'Content-Type': 'application/json' }},
         body: JSON.stringify({{ text }})
       }});
-      if (res.ok) window.location.reload();
-      else alert('Send failed: ' + res.status);
+      if (res.status === 401 || res.status === 403) {{ showSessionExpired(); return false; }}
+      if (res.ok) {{
+        input.value = '';
+        await pollSelectedConversation(cid);
+      }} else {{
+        alert('Send failed: ' + res.status);
+      }}
       return false;
     }}
+    (function startLivePolling() {{
+      const panel = document.getElementById('ops-detail-panel');
+      if (!panel) return;
+      const cid = panel.getAttribute('data-cid');
+      if (!cid) return;
+      pollTimer = setInterval(() => pollSelectedConversation(cid), 3000);
+    }})();
   </script>
 </body>
 </html>"""
