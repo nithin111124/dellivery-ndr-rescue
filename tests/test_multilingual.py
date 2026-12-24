@@ -227,3 +227,46 @@ class MultilingualTests(unittest.TestCase):
         mixed_engine.handle_message(conversation_id=cid3, text="haan")
         self.assertEqual(self.store.get_conversation(cid3).state, STATE_CONFIRMED)
         self.assertEqual(self.tms_server.reattempt_count(awb3), 1)
+
+    def test_localized_slots_in_replies_while_keeping_english_internally_and_in_tms(self) -> None:
+        from ndr_agent.templates import localize_slot, render_template
+
+        self.assertEqual(localize_slot("morning", "en"), "morning")
+        self.assertEqual(localize_slot("morning", "hinglish"), "subah")
+        self.assertEqual(localize_slot("afternoon", "hinglish"), "dopahar")
+        self.assertEqual(localize_slot("evening", "hinglish"), "shaam")
+        self.assertEqual(localize_slot("evening", "hi"), "शाम")
+        self.assertEqual(localize_slot("morning", "ta"), "காலை")
+        self.assertIn("subah, dopahar, ya shaam", render_template("hinglish", "ask_slot_both"))
+
+        llm = MultilingualFakeLLM()
+        engine = ConversationEngine(
+            tms_client=self.tms_client,
+            store=self.store,
+            llm=llm,
+            now_fn=lambda: FIXED_NOW_UTC,
+        )
+        # Hindi conversation: reply uses शाम, but DB & TMS receive "evening"
+        self.tms_server.ndr_items = [
+            {
+                "ndr_id": "NDR_HI_SLOT",
+                "awb": "AWB_HI_SLOT",
+                "brand": "boAt",
+                "status": "open",
+                "attempt_no": 1,
+                "reason_code": "CUSTOMER_NOT_REACHABLE",
+                "customer": {"name": "Raj", "phone": "9812345678", "preferred_language": "hi"},
+                "address": {"line1": "1 Road", "city": "Delhi", "pincode": "110001"},
+            }
+        ]
+        cid = engine.start_conversation(awb="AWB_HI_SLOT", tms_api_key="k-hi")["conversation_id"]
+        r1 = engine.handle_message(conversation_id=cid, text="कल सुबह")
+        self.assertIn("सुबह", r1["messages"][0]["text"])
+        self.assertNotIn("morning", r1["messages"][0]["text"])
+
+        r2 = engine.handle_message(conversation_id=cid, text="हाँ")
+        self.assertIn("सुबह", r2["messages"][0]["text"])
+        self.assertNotIn("morning", r2["messages"][0]["text"])
+        self.assertEqual(self.store.get_conversation(cid).proposed_slot, "morning")
+        reattempts = [r for r in self.tms_server.requests if r.method == "POST" and r.path.endswith("/reattempt")]
+        self.assertEqual(reattempts[-1].body["slot"], "morning")

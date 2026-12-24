@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import html
 import json
 from typing import Any
 
+from .dates import IST
 from .storage import ConversationRecord, ShipmentEventRecord
 
 
 def _esc(val: Any) -> str:
     return html.escape("" if val is None else str(val), quote=True)
+
+
+def _format_ist_ts(iso_ts: str | None) -> str:
+    if not iso_ts:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    except ValueError:
+        return str(iso_ts)
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -106,7 +120,7 @@ def render_ops_dashboard_html(
           <td>{_esc(c.reason_code)}</td>
           <td>{_esc(c.language)}</td>
           <td>{_esc(c.state)} {badge_str}</td>
-          <td>{_esc(c.updated_at[:19].replace('T', ' '))}</td>
+          <td>{_esc(_format_ist_ts(c.updated_at))}</td>
         </tr>"""
 
     if not rows_html:
@@ -123,7 +137,7 @@ def render_ops_dashboard_html(
             for m in messages
         )
         timeline_html = "".join(
-            f'<div class="ev"><strong>{_esc(e.event_type)}</strong> <span class="muted">{_esc(e.created_at[:19].replace("T", " "))}</span><div class="muted">{_esc(json.dumps(e.details, ensure_ascii=False))}</div></div>'
+            f'<div class="ev"><strong>{_esc(e.event_type)}</strong> <span class="muted">{_esc(_format_ist_ts(e.created_at))}</span><div class="muted">{_esc(json.dumps(e.details, ensure_ascii=False))}</div></div>'
             for e in timeline
         )
         detail_html = f"""
@@ -246,7 +260,7 @@ def render_ops_dashboard_html(
 
     <div class="panel">
       <table>
-        <thead><tr><th>AWB</th><th>Attempt</th><th>Reason</th><th>Lang</th><th>State</th><th>Updated (UTC)</th></tr></thead>
+        <thead><tr><th>AWB</th><th>Attempt</th><th>Reason</th><th>Lang</th><th>State</th><th>Updated (IST)</th></tr></thead>
         <tbody>{rows_html}</tbody>
       </table>
     </div>

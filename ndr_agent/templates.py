@@ -50,13 +50,13 @@ _TEMPLATES: dict[str, dict[str, str]] = {
         "reminder": "Quick reminder regarding your shipment ({awb}): please let us know how you'd like to proceed so we can deliver your order.",
     },
     "hinglish": {
-        "greet_unreachable": "Namaste! Aapka {brand} shipment ({awb}) deliver nahi ho paya kyunki aapse sampark nahi ho saka. Re-attempt ke liye kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur time slot (morning, afternoon, ya evening) theek rahega?",
-        "greet_future": "Namaste! Aapne {brand} shipment ({awb}) ke liye baad mein delivery maangi thi. Kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur time slot (morning, afternoon, ya evening) theek rahega?",
+        "greet_unreachable": "Namaste! Aapka {brand} shipment ({awb}) deliver nahi ho paya kyunki aapse sampark nahi ho saka. Re-attempt ke liye kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur time slot (subah, dopahar, ya shaam) theek rahega?",
+        "greet_future": "Namaste! Aapne {brand} shipment ({awb}) ke liye baad mein delivery maangi thi. Kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur time slot (subah, dopahar, ya shaam) theek rahega?",
         "greet_address": "Namaste! Address ki wajah se aapka {brand} shipment ({awb}) deliver nahi ho paya. Kripya apna poora address batayein: house/flat number aur street, paas ka landmark, aur 6-digit pincode.",
         "greet_refused": "Namaste! Aapka {brand} shipment ({awb}) delivery par refuse mark hua hai. Kya aap ise cancel/return (RTO) karna chahte hain, ya naya delivery slot schedule karein?",
         "greet_cod": "Namaste! Cash taiyar na hone ke kaaran aapka {brand} COD shipment ({awb}) deliver nahi ho paya. Kya aap online (prepaid) pay karna chahenge, ya naya delivery slot schedule karein?",
-        "ask_slot_both": "Kripya batayein kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur time slot (morning, afternoon, ya evening) aapke liye theek rahega.",
-        "ask_slot_only": "Theek hai, {date}. Kaunsa time slot sahi rahega: morning, afternoon, ya evening?",
+        "ask_slot_both": "Kripya batayein kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur time slot (subah, dopahar, ya shaam) aapke liye theek rahega.",
+        "ask_slot_only": "Theek hai, {date}. Kaunsa time slot sahi rahega: subah, dopahar, ya shaam?",
         "ask_date_only": "Theek hai, {slot}. Kaunsa din sahi rahega (aaj se 3 din tak, Sunday chhodkar)?",
         "ask_refusal_choice": "Kya main is shipment ko return (RTO) mark kar doon, ya naya delivery slot schedule karoon?",
         "ask_cod_choice": "Kya aap online (prepaid) payment karna chahenge, ya naya delivery slot schedule karoon?",
@@ -65,7 +65,7 @@ _TEMPLATES: dict[str, dict[str, str]] = {
         "confirm_prepaid": "Confirm karne ke liye: kya main aapka order online prepaid par switch karke payment link bhej doon? Confirm karne ke liye 'haan' ya 'yes' likhein.",
         "confirm_rto": "Confirm karne ke liye: kya main yeh order cancel karke return (RTO) mark kar doon? Confirm karne ke liye 'haan' ya 'yes' likhein.",
         "booked": "Aapka re-attempt {date} ({slot}) ke liye book ho gaya hai.",
-        "address_saved_ask_slot": "Aapka naya address save ho gaya hai! Ab batayein re-attempt ke liye kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur slot (morning, afternoon, ya evening) theek rahega?",
+        "address_saved_ask_slot": "Aapka naya address save ho gaya hai! Ab batayein re-attempt ke liye kaunsa din (aaj se 3 din tak, Sunday chhodkar) aur slot (subah, dopahar, ya shaam) theek rahega?",
         "prepaid_confirmed": "Aapka order prepaid par switch ho gaya hai aur payment link aapko bheja ja raha hai.",
         "rto_confirmed": "Aapka shipment aapke anurodh ke anusar return (RTO) mark kar diya gaya hai.",
         "already_booked": "Aapka re-attempt pehle hi {date} ({slot}) ke liye book ho chuka hai.",
@@ -188,6 +188,23 @@ _TEMPLATES: dict[str, dict[str, str]] = {
         "reminder": "உங்கள் பார்சல் ({awb}) தொடர்பான நினைவூட்டல்: உங்கள் ஆர்டரை டெலிவரி செய்ய நீங்கள் என்ன செய்ய விரும்புகிறீர்கள் எனத் தெரிவிக்கவும்.",
     },
 }
+
+
+_SLOT_LABELS: dict[str, dict[str, str]] = {
+    "en": {"morning": "morning", "afternoon": "afternoon", "evening": "evening"},
+    "hinglish": {"morning": "subah", "afternoon": "dopahar", "evening": "shaam"},
+    "hi": {"morning": "सुबह", "afternoon": "दोपहर", "evening": "शाम"},
+    "ta": {"morning": "காலை", "afternoon": "மதியம்", "evening": "மாலை"},
+}
+
+
+def localize_slot(slot: str | None, lang: str) -> str:
+    """Return localized display label for morning/afternoon/evening while keeping internal values English."""
+    if not slot:
+        return ""
+    key = slot.strip().lower()
+    bundle = _SLOT_LABELS.get(lang) or _SLOT_LABELS["en"]
+    return bundle.get(key, key)
 
 
 def render_template(lang: str, key: str, **kwargs: object) -> str:

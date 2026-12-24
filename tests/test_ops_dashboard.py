@@ -118,6 +118,8 @@ class OpsDashboardTests(unittest.TestCase):
             self.assertIn("AWB_OPS_1", r_dash.text)
             self.assertIn("Not available from sandbox", r_dash.text)
             self.assertIn("Not enough data", r_dash.text)
+            self.assertIn("Updated (IST)", r_dash.text)
+            self.assertIn("IST", r_dash.text)
             self.assertNotIn("9876543210", r_dash.text)
 
             # Takeover, reply, release via ops API using the same session cookie

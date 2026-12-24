@@ -25,7 +25,7 @@ from .i18n import detect_language_update, normalize_preferred_language
 from .llm import ExtractionResult, LLMExtractionError, LLMExtractor, LLMRateLimitError
 from .pii import PIIMasker, hash_phone, normalize_digits
 from .storage import AgentStore, ConversationRecord
-from .templates import render_template
+from .templates import localize_slot, render_template
 
 logger = logging.getLogger("ndr_agent.engine")
 
@@ -504,7 +504,7 @@ class ConversationEngine:
             lang,
             "booked",
             date=format_display_date(conv.proposed_date, lang),
-            slot=conv.proposed_slot,
+            slot=localize_slot(conv.proposed_slot, lang),
         )
 
     def _validate_pincode_and_city(
@@ -675,7 +675,7 @@ class ConversationEngine:
                         lang,
                         "already_booked",
                         date=format_display_date(conv.proposed_date or "", lang),
-                        slot=conv.proposed_slot,
+                        slot=localize_slot(conv.proposed_slot, lang),
                     )
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
@@ -1080,7 +1080,7 @@ class ConversationEngine:
                     lang,
                     "confirm_reattempt",
                     date=format_display_date(updated_date, lang),
-                    slot=updated_slot,
+                    slot=localize_slot(updated_slot, lang),
                 )
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
@@ -1096,7 +1096,7 @@ class ConversationEngine:
             if updated_date and not updated_slot:
                 reply = render_template(lang, "ask_slot_only", date=format_display_date(updated_date, lang))
             elif updated_slot and not updated_date:
-                reply = render_template(lang, "ask_date_only", slot=updated_slot)
+                reply = render_template(lang, "ask_date_only", slot=localize_slot(updated_slot, lang))
             elif conv.state == STATE_AWAITING_REFUSAL_CHOICE:
                 reply = render_template(lang, "ask_refusal_choice")
             elif conv.state == STATE_AWAITING_COD_CHOICE:
