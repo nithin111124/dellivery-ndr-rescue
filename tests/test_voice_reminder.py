@@ -288,3 +288,85 @@ class VoiceReminderTests(unittest.TestCase):
             r_take = client.post("/api/ops/shipments/AWB_DEMO/voice-call", headers={"X-Ops-Password": "ops-pw"})
             self.assertEqual(r_take.status_code, 409)
         vc.close()
+
+    def test_upgrades_from_main_schema_without_voice_called_at_or_webhook_table(self) -> None:
+        import sqlite3
+
+        upgrade_db = os.path.join(self._tmpdir.name, "main_schema.db")
+        conn = sqlite3.connect(upgrade_db)
+        conn.executescript(
+            """
+            CREATE TABLE opted_out_phones (
+                phone_hash TEXT PRIMARY KEY, awb TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE conversations (
+                conversation_id TEXT PRIMARY KEY, awb TEXT NOT NULL, attempt_no INTEGER NOT NULL,
+                phone_hash TEXT NOT NULL, state TEXT NOT NULL, language TEXT NOT NULL DEFAULT 'en',
+                reason_code TEXT NOT NULL DEFAULT 'CUSTOMER_NOT_REACHABLE', pending_action TEXT,
+                proposed_date TEXT, proposed_slot TEXT, proposed_line1 TEXT, proposed_landmark TEXT,
+                proposed_city TEXT, proposed_pincode TEXT, proposed_rto_reason TEXT,
+                ndr_city TEXT, ndr_pincode TEXT, ndr_attempted_at TEXT, idempotency_key TEXT,
+                action_fingerprint TEXT, needs_ops INTEGER NOT NULL DEFAULT 0,
+                human_takeover INTEGER NOT NULL DEFAULT 0, last_customer_reply_at TEXT,
+                chat_token TEXT, started_by TEXT NOT NULL DEFAULT 'outreach',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE outreach_jobs (
+                awb TEXT NOT NULL, attempt_no INTEGER NOT NULL, conversation_id TEXT,
+                phone_hash TEXT NOT NULL, status TEXT NOT NULL, initial_sent_at TEXT NOT NULL,
+                reminder_sent_at TEXT, ops_flagged_at TEXT, PRIMARY KEY (awb, attempt_no)
+            );
+            CREATE TABLE conversation_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE shipment_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, awb TEXT NOT NULL, conversation_id TEXT,
+                event_type TEXT NOT NULL, details_json TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (
+                conversation_id, awb, attempt_no, phone_hash, state, created_at, updated_at
+            ) VALUES ('cid-main-1', 'AWB_MAIN_1', 1, 'h1', 'AWAITING_SLOT', '2026-12-23T08:00:00Z', '2026-12-23T08:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO outreach_jobs (
+                awb, attempt_no, conversation_id, phone_hash, status, initial_sent_at, reminder_sent_at, ops_flagged_at
+            ) VALUES ('AWB_MAIN_1', 1, 'cid-main-1', 'h1', 'REMINDED', '2026-12-23T08:00:00Z', '2026-12-23T10:00:00Z', NULL)
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        upgraded = SQLiteAgentStore(upgrade_db)
+        try:
+            jobs = upgraded.list_active_outreach_jobs()
+            self.assertEqual(len(jobs), 1)
+            self.assertIsNone(jobs[0][0].voice_called_at)
+            self.assertTrue(
+                upgraded.claim_voice_call(
+                    awb="AWB_MAIN_1",
+                    attempt_no=1,
+                    conversation_id="cid-main-1",
+                    phone_hash="h1",
+                    now_iso="2026-12-23T11:00:00Z",
+                )
+            )
+            self.assertFalse(
+                upgraded.claim_voice_call(
+                    awb="AWB_MAIN_1",
+                    attempt_no=1,
+                    conversation_id="cid-main-1",
+                    phone_hash="h1",
+                    now_iso="2026-12-23T11:05:00Z",
+                )
+            )
+            self.assertTrue(upgraded.claim_telnyx_webhook_event(event_id="e1", call_control_id="cc1", event_type="call.answered"))
+            self.assertFalse(upgraded.claim_telnyx_webhook_event(event_id="e1", call_control_id="cc1", event_type="call.answered"))
+        finally:
+            upgraded.close()
