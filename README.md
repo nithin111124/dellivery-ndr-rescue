@@ -56,7 +56,7 @@ uvicorn ndr_agent.app:create_default_app --factory --host 0.0.0.0 --port 8000
 - Ops Dashboard: `GET /ops` (sign in with `OPS_PASSWORD`)
 
 ### Run offline unit tests
-All **59** unit tests run offline against a local fake TMS (`tests/fake_tms.py`) and fake LLMs—never touching the live sandbox (**1** of the 59 tests is skipped cleanly when `sample_conversations.jsonl` isn't present):
+All **65** unit tests run offline against a local fake TMS (`tests/fake_tms.py`) and fake LLMs—never touching the live sandbox (**1** of the 65 tests is skipped cleanly when `sample_conversations.jsonl` isn't present):
 ```bash
 python -m unittest discover -s tests -v
 ```
@@ -106,6 +106,7 @@ Configure these in `.env` locally or in Render's Environment tab (never commit v
 - **Eval Hooks (`EVAL_HOOKS_ENABLED=true`):**
   - `POST /api/eval/conversations` starts a conversation for an `awb` using the passed-in `tms_api_key` (kept strictly in memory, never saved to the DB).
   - `POST /api/eval/conversations/{conversation_id}/messages` sends a customer turn through the same `ConversationEngine` used by `/c/{chat_token}` web chat.
+- **Per-Brand Config (`ndr_agent/brand_config.py`):** Configure greeting `tone` (`formal` or `friendly`), `allowed_actions`, and `allowed_languages` per brand in one file. Unlisted or invalid entries fall back safely to defaults (with a warning log). Disallowed actions are never offered in chat and route to ops with no TMS write; `STOP` and safety rules cannot be turned off.
 
 ---
 
@@ -121,7 +122,7 @@ Configure these in `.env` locally or in Render's Environment tab (never commit v
 
 ## 7. Eval Results & Limits
 
-- **Offline unit suite:** **59/59** tests pass (`python -m unittest discover -s tests -v`; **1** of the 59 tests is skipped when `sample_conversations.jsonl` isn't present), covering TMS rate limiting, retries, lost-response idempotency, all 5 flows, 4 languages, `LLM_FALLBACK_MODEL`, outreach cursor/reminders, web chat, ops dashboard, and Telnyx voice reminders/webhooks.
+- **Offline unit suite:** **65/65** tests pass (`python -m unittest discover -s tests -v`; **1** of the 65 tests is skipped when `sample_conversations.jsonl` isn't present), covering TMS rate limiting, retries, lost-response idempotency, all 5 flows, 4 languages, `LLM_FALLBACK_MODEL`, outreach cursor/reminders, web chat, ops dashboard, Telnyx voice reminders/webhooks, and per-brand config.
 - **Live Render + Sandbox verification:** Verified live on `https://dellivery-ndr-rescue-7qv7.onrender.com` across English, Hindi (Devanagari), Tamil, and `ADDRESS_ISSUE` (invalid pincode rejection followed by valid pincode + address update + re-attempt booking).
 - **Eval script limits:** `scripts/eval_en.py`, `scripts/eval_all.py`, and `scripts/eval_custom_25.py` test against `sample_conversations.jsonl` and 25 custom English cases. A **277/279** run on `sample_conversations.jsonl` passed **before later changes** (automated outreach, web chat, ops dashboard, slot/date localization, and `LLM_FALLBACK_MODEL`). Because `sample_conversations.jsonl` was used during development to uncover and fix edge cases, accuracy on those samples is not an unbiased held-out benchmark; real accuracy must be measured on unseen pilot traffic.
 
