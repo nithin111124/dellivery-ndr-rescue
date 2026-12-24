@@ -27,6 +27,7 @@ About **18%** of COD shipments fail on the first attempt (NDR). The 40-person Gu
 - **Safety & validation:** Pre-LLM `STOP` check + hashed-phone opt-out, PII masking before LLM/logs, IST date rules (today–3 days, no Sundays), clear-yes confirmation before any TMS write, `LLM_FALLBACK_MODEL` on `429`/`5xx`/timeout, and deterministic fallback for unambiguous replies.
 - **Resilient TMS client:** `30 req/min` per key, `Retry-After` on `429`, `5xx`/timeout backoff, paginated NDR list, pre-send `Idempotency-Key` in SQLite/Postgres, and `UNKNOWN` recovery via timeline/retry + ops flag.
 - **Automatic outreach & Web Chat:** Background NDR polling with persistent page cursor (`AUTO_OUTREACH`), 2-hour reminder + 2-hour ops handoff, and mobile-friendly `/c/{chat_token}` web chat.
+- **Outbound voice reminder (Telnyx):** `VOICE_ENABLED` off by default; one-way reminder call in the customer's language (`en`, `hinglish`, `hi`, `ta`) after chat reminder silence and before ops handoff, dialing ONLY `VOICE_TEST_NUMBER`, skipping opted-out/resolved/taken-over chats, with Ed25519-signed `POST /telnyx/webhook` deduplication and `OPS_PASSWORD`-protected `POST /api/ops/shipments/{awb}/voice-call` for demos.
 - **Ops Dashboard (`/ops`):** `OPS_PASSWORD`-protected (`HttpOnly`/`Secure`/`SameSite=Strict` cookie + failed-login rate limit), `"Needs attention"` filter first, conversation view, takeover/release/reply, IST shipment timeline, and timeline-based metrics (showing `re-attempt scheduled` separately from `rescued`, actual Gemini token cost estimates, and `"Not available from sandbox"` for delivery status).
 
 ### In Scope — Planned (Post-Sandbox / Production)
@@ -34,7 +35,6 @@ About **18%** of COD shipments fail on the first attempt (NDR). The 40-person Gu
 - **Held-out evaluation:** Measure accuracy on unseen pilot conversations (outside `sample_conversations.jsonl` used during development).
 
 ### Non-Scope (Out of Scope)
-- **Voice calls** (no automated or outbound calling).
 - **Promises:** never offer refunds, discounts, or free delivery.
 - **Sunday deliveries** or re-attempts more than 3 days ahead.
 - **Live WhatsApp/SMS** integration (web chat only for pilot) and rollout beyond pilot brands.
