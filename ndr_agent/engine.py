@@ -20,6 +20,7 @@ from .address_parser import (
     looks_like_pincode_correction,
     parse_address_fields,
 )
+from .brand_config import BrandConfig, get_brand_config
 from .dates import format_display_date, resolve_relative_date_ist
 from .i18n import detect_language_update, normalize_preferred_language
 from .llm import ExtractionResult, LLMExtractionError, LLMExtractor, LLMRateLimitError
@@ -77,6 +78,64 @@ ACTION_REATTEMPT = "reattempt"
 ACTION_UPDATE_ADDRESS = "update_address"
 ACTION_PREPAID = "switch_payment_mode"
 ACTION_RTO = "mark_rto"
+
+
+def resolve_initial_flow(
+    ndr: dict[str, Any],
+    *,
+    brand_configs: dict[str, Any] | None = None,
+) -> tuple[str, str | None, str, str, bool, str | None]:
+    """Resolve (init_state, pending_action, lang, greeting, needs_ops, disallowed_action) using BrandConfig."""
+    awb = str(ndr.get("awb") or "").strip()
+    brand_raw = str(ndr.get("brand") or "").strip()
+    brand_label = brand_raw or "your order"
+    cfg = get_brand_config(brand_raw, configs=brand_configs)
+
+    customer = ndr.get("customer") or {}
+    pref_lang = normalize_preferred_language(customer.get("preferred_language"))
+    if pref_lang in cfg.allowed_languages:
+        lang = pref_lang
+    elif "en" in cfg.allowed_languages:
+        lang = "en"
+    else:
+        lang = sorted(cfg.allowed_languages)[0]
+
+    reason_code = str(ndr.get("reason_code") or "CUSTOMER_NOT_REACHABLE").strip().upper()
+    allowed = cfg.allowed_actions
+    formal_suffix = "_formal" if cfg.tone == "formal" else ""
+
+    if reason_code == "ADDRESS_ISSUE":
+        if ACTION_UPDATE_ADDRESS not in allowed:
+            return STATE_NEEDS_OPS, None, lang, render_template(lang, "disallowed_action_ops", awb=awb), True, ACTION_UPDATE_ADDRESS
+        return STATE_AWAITING_ADDRESS, ACTION_UPDATE_ADDRESS, lang, render_template(lang, f"greet_address{formal_suffix}", brand=brand_label, awb=awb), False, None
+
+    if reason_code == "CUSTOMER_REFUSED":
+        rto_ok = ACTION_RTO in allowed
+        reattempt_ok = ACTION_REATTEMPT in allowed
+        if rto_ok and reattempt_ok:
+            return STATE_AWAITING_REFUSAL_CHOICE, ACTION_RTO, lang, render_template(lang, f"greet_refused{formal_suffix}", brand=brand_label, awb=awb), False, None
+        if rto_ok:
+            return STATE_AWAITING_CONFIRMATION, ACTION_RTO, lang, render_template(lang, f"greet_refused_rto_only{formal_suffix}", brand=brand_label, awb=awb), False, None
+        if reattempt_ok:
+            return STATE_AWAITING_SLOT, ACTION_REATTEMPT, lang, render_template(lang, f"greet_unreachable{formal_suffix}", brand=brand_label, awb=awb), False, None
+        return STATE_NEEDS_OPS, None, lang, render_template(lang, "disallowed_action_ops", awb=awb), True, ACTION_RTO
+
+    if reason_code == "COD_NOT_READY":
+        prepaid_ok = ACTION_PREPAID in allowed
+        reattempt_ok = ACTION_REATTEMPT in allowed
+        if prepaid_ok and reattempt_ok:
+            return STATE_AWAITING_COD_CHOICE, None, lang, render_template(lang, f"greet_cod{formal_suffix}", brand=brand_label, awb=awb), False, None
+        if prepaid_ok:
+            return STATE_AWAITING_CONFIRMATION, ACTION_PREPAID, lang, render_template(lang, f"greet_cod_prepaid_only{formal_suffix}", brand=brand_label, awb=awb), False, None
+        if reattempt_ok:
+            return STATE_AWAITING_SLOT, ACTION_REATTEMPT, lang, render_template(lang, f"greet_unreachable{formal_suffix}", brand=brand_label, awb=awb), False, None
+        return STATE_NEEDS_OPS, None, lang, render_template(lang, "disallowed_action_ops", awb=awb), True, ACTION_PREPAID
+
+    if ACTION_REATTEMPT not in allowed:
+        return STATE_NEEDS_OPS, None, lang, render_template(lang, "disallowed_action_ops", awb=awb), True, ACTION_REATTEMPT
+
+    greet_base = "greet_future" if reason_code == "FUTURE_DELIVERY_REQUESTED" else "greet_unreachable"
+    return STATE_AWAITING_SLOT, ACTION_REATTEMPT, lang, render_template(lang, f"{greet_base}{formal_suffix}", brand=brand_label, awb=awb), False, None
 
 
 MAX_MESSAGE_LENGTH = 1000
@@ -177,11 +236,13 @@ class ConversationEngine:
         store: AgentStore,
         llm: LLMExtractor,
         now_fn: Callable[[], datetime] | None = None,
+        brand_configs: dict[str, Any] | None = None,
     ) -> None:
         self._tms = tms_client
         self._store = store
         self._llm = llm
         self._now_fn = now_fn
+        self._brand_configs = brand_configs
 
         # Kept strictly in memory — never persisted to SQLite/Postgres or logged.
         self._api_keys: dict[str, str] = {}
@@ -247,29 +308,11 @@ class ConversationEngine:
             self._maskers[conversation_id] = masker
             self._conv_locks[conversation_id] = threading.Lock()
 
-        brand = ndr.get("brand") or "your order"
-        if reason_code == "ADDRESS_ISSUE":
-            init_state = STATE_AWAITING_ADDRESS
-            pending_action = ACTION_UPDATE_ADDRESS
-            greet_key = "greet_address"
-        elif reason_code == "CUSTOMER_REFUSED":
-            init_state = STATE_AWAITING_REFUSAL_CHOICE
-            pending_action = ACTION_RTO
-            greet_key = "greet_refused"
-        elif reason_code == "COD_NOT_READY":
-            init_state = STATE_AWAITING_COD_CHOICE
-            pending_action = None
-            greet_key = "greet_cod"
-        elif reason_code == "FUTURE_DELIVERY_REQUESTED":
-            init_state = STATE_AWAITING_SLOT
-            pending_action = ACTION_REATTEMPT
-            greet_key = "greet_future"
-        else:
-            init_state = STATE_AWAITING_SLOT
-            pending_action = ACTION_REATTEMPT
-            greet_key = "greet_unreachable"
-
-        greeting = render_template(lang, greet_key, brand=brand, awb=awb)
+        brand = str(ndr.get("brand") or "").strip()
+        init_state, pending_action, lang, greeting, needs_ops, disallowed_action = resolve_initial_flow(
+            ndr,
+            brand_configs=self._brand_configs,
+        )
         ndr_attempted_at = str(ndr.get("attempted_at") or "").strip() or None
         self._store.create_conversation(
             conversation_id=conversation_id,
@@ -283,13 +326,23 @@ class ConversationEngine:
             ndr_pincode=ndr_pincode,
             ndr_attempted_at=ndr_attempted_at,
             pending_action=pending_action,
+            brand=brand,
         )
+        if needs_ops:
+            self._store.update_conversation(conversation_id, needs_ops=True)
         self._store.add_shipment_event(
             awb,
             "conversation_started",
             {"attempt_no": attempt_no, "reason_code": reason_code, "language": lang},
             conversation_id=conversation_id,
         )
+        if needs_ops and disallowed_action:
+            self._store.add_shipment_event(
+                awb,
+                "flagged_for_ops",
+                {"reason": "disallowed_brand_action", "action": disallowed_action},
+                conversation_id=conversation_id,
+            )
         self._store.add_message(conversation_id, "assistant", greeting)
         return {"conversation_id": conversation_id, "messages": [{"text": greeting}]}
 
@@ -411,9 +464,36 @@ class ConversationEngine:
             )
             return False, render_template(lang, "unknown_ops")
 
+    def _brand_cfg(self, brand: str | None) -> BrandConfig:
+        return get_brand_config(brand, configs=self._brand_configs)
+
+    def _flag_disallowed_action(self, conv: ConversationRecord, *, action: str) -> str:
+        self._store.update_conversation(conv.conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+        self._store.add_shipment_event(
+            conv.awb,
+            "flagged_for_ops",
+            {"reason": "disallowed_brand_action", "action": action},
+            conversation_id=conv.conversation_id,
+        )
+        return render_template(conv.language, "disallowed_action_ops", awb=conv.awb)
+
+    def _render_no_promise(self, lang: str, cfg: BrandConfig) -> str:
+        reattempt_ok = ACTION_REATTEMPT in cfg.allowed_actions
+        rto_ok = ACTION_RTO in cfg.allowed_actions
+        if reattempt_ok and rto_ok:
+            return render_template(lang, "no_promise")
+        if reattempt_ok:
+            return render_template(lang, "no_promise_reattempt_only")
+        if rto_ok:
+            return render_template(lang, "no_promise_rto_only")
+        return render_template(lang, "no_promise_neutral")
+
     def _execute_confirmed_action(self, conv: ConversationRecord, *, api_key: str) -> str:
         action = conv.pending_action or ACTION_REATTEMPT
         lang = conv.language
+        cfg = self._brand_cfg(conv.brand)
+        if action not in cfg.allowed_actions:
+            return self._flag_disallowed_action(conv, action=action)
 
         if action == ACTION_UPDATE_ADDRESS:
             assert conv.proposed_line1 and conv.proposed_pincode and conv.proposed_city is not None
@@ -435,6 +515,15 @@ class ConversationEngine:
             if not ok:
                 assert err_reply is not None
                 return err_reply
+            if ACTION_REATTEMPT not in cfg.allowed_actions:
+                self._store.update_conversation(conv.conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+                self._store.add_shipment_event(
+                    conv.awb,
+                    "flagged_for_ops",
+                    {"reason": "disallowed_brand_action", "action": ACTION_REATTEMPT},
+                    conversation_id=conv.conversation_id,
+                )
+                return render_template(lang, "address_saved_ops", awb=conv.awb)
             self._store.update_conversation(
                 conv.conversation_id,
                 state=STATE_AWAITING_SLOT,
@@ -642,8 +731,10 @@ class ConversationEngine:
             if not api_key and conv.state not in RESOLVED_STATES and not conv.human_takeover:
                 raise MissingSessionKeyError(f"No in-memory TMS API key for conversation {conversation_id}")
 
-            # Update sticky language only on clear signal (never on bare ok/STOP/loanwords)
-            lang = detect_language_update(text, conv.language)
+            cfg = self._brand_cfg(conv.brand)
+            # Update sticky language only on clear signal AND only if allowed by brand config
+            detected_lang = detect_language_update(text, conv.language)
+            lang = detected_lang if detected_lang in cfg.allowed_languages else conv.language
             if lang != conv.language:
                 conv = self._store.update_conversation(conversation_id, language=lang)
 
@@ -738,7 +829,7 @@ class ConversationEngine:
                     {"state": conv.state},
                     conversation_id=conversation_id,
                 )
-                reply = render_template(lang, "no_promise")
+                reply = self._render_no_promise(lang, cfg)
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
@@ -967,7 +1058,7 @@ class ConversationEngine:
                     {"state": conv.state},
                     conversation_id=conversation_id,
                 )
-                reply = render_template(lang, "no_promise")
+                reply = self._render_no_promise(lang, cfg)
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
@@ -1016,6 +1107,10 @@ class ConversationEngine:
 
             # Mind changes
             if extracted.intent == "choose_prepaid":
+                if ACTION_PREPAID not in cfg.allowed_actions:
+                    reply = self._flag_disallowed_action(conv, action=ACTION_PREPAID)
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
                 self._store.update_conversation(
                     conversation_id,
                     state=STATE_AWAITING_CONFIRMATION,
@@ -1032,6 +1127,10 @@ class ConversationEngine:
                 return {"messages": [{"text": reply}]}
 
             if extracted.intent == "refuse_rto":
+                if ACTION_RTO not in cfg.allowed_actions:
+                    reply = self._flag_disallowed_action(conv, action=ACTION_RTO)
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
                 self._store.update_conversation(
                     conversation_id,
                     state=STATE_AWAITING_CONFIRMATION,
@@ -1049,6 +1148,10 @@ class ConversationEngine:
                 return {"messages": [{"text": reply}]}
 
             if extracted.intent == "provide_address":
+                if ACTION_UPDATE_ADDRESS not in cfg.allowed_actions:
+                    reply = self._flag_disallowed_action(conv, action=ACTION_UPDATE_ADDRESS)
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
                 self._store.update_conversation(
                     conversation_id,
                     state=STATE_AWAITING_ADDRESS,
@@ -1061,6 +1164,11 @@ class ConversationEngine:
 
             updated_date = new_date if new_date is not None else conv.proposed_date
             updated_slot = extracted.slot if extracted.slot is not None else conv.proposed_slot
+
+            if (updated_date or updated_slot) and ACTION_REATTEMPT not in cfg.allowed_actions:
+                reply = self._flag_disallowed_action(conv, action=ACTION_REATTEMPT)
+                self._store.add_message(conversation_id, "assistant", reply)
+                return {"messages": [{"text": reply}]}
 
             if updated_date and updated_slot:
                 conv = self._store.update_conversation(
@@ -1098,9 +1206,9 @@ class ConversationEngine:
             elif updated_slot and not updated_date:
                 reply = render_template(lang, "ask_date_only", slot=localize_slot(updated_slot, lang))
             elif conv.state == STATE_AWAITING_REFUSAL_CHOICE:
-                reply = render_template(lang, "ask_refusal_choice")
+                reply = render_template(lang, "ask_refusal_choice" if (ACTION_RTO in cfg.allowed_actions and ACTION_REATTEMPT in cfg.allowed_actions) else "ask_refusal_rto_only")
             elif conv.state == STATE_AWAITING_COD_CHOICE:
-                reply = render_template(lang, "ask_cod_choice")
+                reply = render_template(lang, "ask_cod_choice" if (ACTION_PREPAID in cfg.allowed_actions and ACTION_REATTEMPT in cfg.allowed_actions) else "ask_cod_prepaid_only")
             else:
                 reply = render_template(lang, "ask_slot_both")
             self._store.add_message(conversation_id, "assistant", reply)

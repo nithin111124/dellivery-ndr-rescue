@@ -46,6 +46,7 @@ class ConversationRecord:
     last_customer_reply_at: str | None = None
     chat_token: str = ""
     started_by: str = "eval"
+    brand: str = ""
     created_at: str = ""
     updated_at: str = ""
 
@@ -99,6 +100,7 @@ class AgentStore(Protocol):
         ndr_attempted_at: str | None = None,
         pending_action: str | None = None,
         started_by: str = "eval",
+        brand: str = "",
     ) -> ConversationRecord: ...
     def get_conversation(self, conversation_id: str) -> ConversationRecord | None: ...
     def get_conversation_by_token(self, chat_token: str) -> ConversationRecord | None: ...
@@ -182,6 +184,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     last_customer_reply_at TEXT,
     chat_token          TEXT,
     started_by          TEXT NOT NULL DEFAULT 'eval',
+    brand               TEXT NOT NULL DEFAULT '',
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
@@ -268,6 +271,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     last_customer_reply_at TEXT,
     chat_token          TEXT,
     started_by          TEXT NOT NULL DEFAULT 'eval',
+    brand               TEXT NOT NULL DEFAULT '',
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
@@ -348,6 +352,7 @@ def _row_to_conv(row: Any) -> ConversationRecord:
         last_customer_reply_at=row["last_customer_reply_at"],
         chat_token=row["chat_token"] or "",
         started_by=row["started_by"] or "eval",
+        brand=(row["brand"] or "") if "brand" in row.keys() else "",
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -559,6 +564,7 @@ class SQLiteAgentStore:
                 ("last_customer_reply_at", "TEXT"),
                 ("chat_token", "TEXT"),
                 ("started_by", "TEXT NOT NULL DEFAULT 'eval'"),
+                ("brand", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_def}")
@@ -621,6 +627,7 @@ class SQLiteAgentStore:
         ndr_attempted_at: str | None = None,
         pending_action: str | None = None,
         started_by: str = "eval",
+        brand: str = "",
     ) -> ConversationRecord:
         def _tx() -> ConversationRecord:
             now = _utc_now_iso()
@@ -632,8 +639,8 @@ class SQLiteAgentStore:
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
                     ndr_city, ndr_pincode, ndr_attempted_at, idempotency_key, action_fingerprint, needs_ops,
-                    chat_token, started_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?)
+                    chat_token, started_by, brand, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -649,6 +656,7 @@ class SQLiteAgentStore:
                     ndr_attempted_at,
                     token,
                     started_by,
+                    brand,
                     now,
                     now,
                 ),
@@ -839,6 +847,7 @@ class SQLiteAgentStore:
         pending_action: str | None,
         greeting: str,
         now_iso: str,
+        brand: str = "",
     ) -> OutreachJobRecord | None:
         """Atomically claim (awb, attempt_no) and create conversation + greeting, or skip if opted-out/claimed."""
 
@@ -879,8 +888,8 @@ class SQLiteAgentStore:
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
                     ndr_city, ndr_pincode, ndr_attempted_at, idempotency_key, action_fingerprint, needs_ops,
-                    human_takeover, last_customer_reply_at, chat_token, started_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, 0, 0, NULL, ?, 'outreach', ?, ?)
+                    human_takeover, last_customer_reply_at, chat_token, started_by, brand, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, 0, 0, NULL, ?, 'outreach', ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -895,6 +904,7 @@ class SQLiteAgentStore:
                     ndr_pincode,
                     ndr_attempted_at,
                     token,
+                    brand,
                     now_iso,
                     now_iso,
                 ),
@@ -942,7 +952,7 @@ class SQLiteAgentStore:
                        c.idempotency_key AS c_idempotency_key, c.action_fingerprint AS c_action_fingerprint,
                        c.needs_ops AS c_needs_ops, c.human_takeover AS c_human_takeover,
                        c.last_customer_reply_at AS c_last_customer_reply_at,
-                       c.created_at AS c_created_at, c.updated_at AS c_updated_at
+                       c.brand AS c_brand, c.created_at AS c_created_at, c.updated_at AS c_updated_at
                 FROM outreach_jobs j
                 JOIN conversations c ON j.conversation_id = c.conversation_id
                 WHERE j.status IN ('STARTED', 'REMINDED')
@@ -975,6 +985,7 @@ class SQLiteAgentStore:
                     needs_ops=bool(r["c_needs_ops"]),
                     human_takeover=bool(r["c_human_takeover"]),
                     last_customer_reply_at=r["c_last_customer_reply_at"],
+                    brand=r["c_brand"] or "",
                     created_at=r["c_created_at"],
                     updated_at=r["c_updated_at"],
                 )
@@ -1250,6 +1261,7 @@ class PostgresAgentStore:
                     ("last_customer_reply_at", "TEXT"),
                     ("chat_token", "TEXT"),
                     ("started_by", "TEXT NOT NULL DEFAULT 'eval'"),
+                    ("brand", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     cur.execute(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
                 cur.execute(
@@ -1314,6 +1326,7 @@ class PostgresAgentStore:
         ndr_attempted_at: str | None = None,
         pending_action: str | None = None,
         started_by: str = "eval",
+        brand: str = "",
     ) -> ConversationRecord:
         def _tx(cur) -> ConversationRecord:
             now = _utc_now_iso()
@@ -1325,8 +1338,8 @@ class PostgresAgentStore:
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
                     ndr_city, ndr_pincode, ndr_attempted_at, idempotency_key, action_fingerprint, needs_ops,
-                    chat_token, started_by, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, %s, NULL, NULL, FALSE, %s, %s, %s, %s)
+                    chat_token, started_by, brand, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, %s, NULL, NULL, FALSE, %s, %s, %s, %s, %s)
                 """,
                 (
                     conversation_id,
@@ -1342,6 +1355,7 @@ class PostgresAgentStore:
                     ndr_attempted_at,
                     token,
                     started_by,
+                    brand,
                     now,
                     now,
                 ),
@@ -1526,6 +1540,7 @@ class PostgresAgentStore:
         pending_action: str | None,
         greeting: str,
         now_iso: str,
+        brand: str = "",
     ) -> OutreachJobRecord | None:
         def _tx(cur) -> OutreachJobRecord | None:
             cur.execute(
@@ -1562,8 +1577,8 @@ class PostgresAgentStore:
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
                     ndr_city, ndr_pincode, ndr_attempted_at, idempotency_key, action_fingerprint, needs_ops,
-                    human_takeover, last_customer_reply_at, chat_token, started_by, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, %s, NULL, NULL, FALSE, FALSE, NULL, %s, 'outreach', %s, %s)
+                    human_takeover, last_customer_reply_at, chat_token, started_by, brand, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, %s, NULL, NULL, FALSE, FALSE, NULL, %s, 'outreach', %s, %s, %s)
                 """,
                 (
                     conversation_id,
@@ -1578,6 +1593,7 @@ class PostgresAgentStore:
                     ndr_pincode,
                     ndr_attempted_at,
                     token,
+                    brand,
                     now_iso,
                     now_iso,
                 ),
@@ -1624,7 +1640,7 @@ class PostgresAgentStore:
                        c.idempotency_key AS c_idempotency_key, c.action_fingerprint AS c_action_fingerprint,
                        c.needs_ops AS c_needs_ops, c.human_takeover AS c_human_takeover,
                        c.last_customer_reply_at AS c_last_customer_reply_at,
-                       c.created_at AS c_created_at, c.updated_at AS c_updated_at
+                       c.brand AS c_brand, c.created_at AS c_created_at, c.updated_at AS c_updated_at
                 FROM outreach_jobs j
                 JOIN conversations c ON j.conversation_id = c.conversation_id
                 WHERE j.status IN ('STARTED', 'REMINDED')
@@ -1657,6 +1673,7 @@ class PostgresAgentStore:
                     needs_ops=bool(r["c_needs_ops"]),
                     human_takeover=bool(r["c_human_takeover"]),
                     last_customer_reply_at=r["c_last_customer_reply_at"],
+                    brand=r["c_brand"] or "",
                     created_at=r["c_created_at"],
                     updated_at=r["c_updated_at"],
                 )

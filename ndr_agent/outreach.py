@@ -20,6 +20,7 @@ from .engine import (
     STATE_AWAITING_COD_CHOICE,
     STATE_AWAITING_REFUSAL_CHOICE,
     STATE_AWAITING_SLOT,
+    resolve_initial_flow,
 )
 from .i18n import normalize_preferred_language
 from .pii import hash_phone
@@ -40,28 +41,6 @@ def _parse_iso(ts: str) -> datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
-
-
-def _initial_state_and_greeting(ndr: dict[str, Any]) -> tuple[str, str | None, str, str]:
-    awb = str(ndr.get("awb") or "")
-    reason_code = str(ndr.get("reason_code") or "CUSTOMER_NOT_REACHABLE").strip().upper()
-    customer = ndr.get("customer") or {}
-    lang = normalize_preferred_language(customer.get("preferred_language"))
-    brand = ndr.get("brand") or "your order"
-
-    if reason_code == "ADDRESS_ISSUE":
-        init_state, pending_action, greet_key = STATE_AWAITING_ADDRESS, ACTION_UPDATE_ADDRESS, "greet_address"
-    elif reason_code == "CUSTOMER_REFUSED":
-        init_state, pending_action, greet_key = STATE_AWAITING_REFUSAL_CHOICE, ACTION_RTO, "greet_refused"
-    elif reason_code == "COD_NOT_READY":
-        init_state, pending_action, greet_key = STATE_AWAITING_COD_CHOICE, None, "greet_cod"
-    elif reason_code == "FUTURE_DELIVERY_REQUESTED":
-        init_state, pending_action, greet_key = STATE_AWAITING_SLOT, ACTION_REATTEMPT, "greet_future"
-    else:
-        init_state, pending_action, greet_key = STATE_AWAITING_SLOT, ACTION_REATTEMPT, "greet_unreachable"
-
-    greeting = render_template(lang, greet_key, brand=brand, awb=awb)
-    return init_state, pending_action, lang, greeting
 
 
 def trigger_voice_reminder(
@@ -254,7 +233,7 @@ class OutreachWorker:
                         address = ndr.get("address") or {}
                         phone = str(customer.get("phone") or ndr.get("customer_phone") or "")
                         phone_hash = hash_phone(phone) if phone else f"awb:{awb}"
-                        init_state, pending_action, lang, greeting = _initial_state_and_greeting(ndr)
+                        init_state, pending_action, lang, greeting, _needs_ops, _disallowed = resolve_initial_flow(ndr)
                         job = self._store.claim_and_start_outreach(
                             awb=awb,
                             attempt_no=attempt_no,
@@ -269,6 +248,7 @@ class OutreachWorker:
                             pending_action=pending_action,
                             greeting=greeting,
                             now_iso=now_iso,
+                            brand=str(ndr.get("brand") or "").strip(),
                         )
                         if job is not None:
                             stats["started"] += 1
