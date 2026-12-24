@@ -740,7 +740,7 @@ class ConversationEngine:
 
             masker = self._get_masker(conversation_id)
             masked_text = masker.mask(text)
-            logger.info("Received message for conversation=%s lang=%s msg=%s", conversation_id, lang, masked_text)
+            logger.info("Received message for conversation=%s lang=%s", conversation_id, lang)
             reply_ts = (self._now_fn() if self._now_fn else datetime.now(timezone.utc)).isoformat()
             conv = self._store.update_conversation(conversation_id, last_customer_reply_at=reply_ts)
             self._store.add_message(conversation_id, "customer", masked_text)
@@ -858,12 +858,21 @@ class ConversationEngine:
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Privacy first: if in AWAITING_ADDRESS OR message looks like an address in any script,
-            # parse in code / ask field by field — NEVER send to LLM!
-            if conv.state == STATE_AWAITING_ADDRESS or (
-                conv.state not in (STATE_AWAITING_CONFIRMATION,) and looks_like_address(text)
-            ):
+            # Privacy first: if in AWAITING_ADDRESS OR message looks like an address in any script
+            # (across ALL states, including AWAITING_CONFIRMATION), parse in code — NEVER send to LLM!
+            if conv.state == STATE_AWAITING_ADDRESS or looks_like_address(text):
                 assert api_key is not None
+                if ACTION_UPDATE_ADDRESS not in cfg.allowed_actions:
+                    reply = self._flag_disallowed_action(conv, action=ACTION_UPDATE_ADDRESS)
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
+                if conv.state != STATE_AWAITING_ADDRESS:
+                    conv = self._store.update_conversation(
+                        conversation_id,
+                        state=STATE_AWAITING_ADDRESS,
+                        pending_action=ACTION_UPDATE_ADDRESS,
+                        clear_proposed=True,
+                    )
                 if conv.proposed_line1 and conv.proposed_landmark and not conv.proposed_pincode:
                     pin_cand = extract_pincode_candidate(text) or normalize_digits(text.strip())
                     _, reply = self._validate_pincode_and_city(
@@ -971,7 +980,7 @@ class ConversationEngine:
             # Call LLM with masked text
             try:
                 now_utc = self._now_fn() if self._now_fn else None
-                logger.info("Extracting intent/date/slot for conversation=%s lang=%s msg=%s", conversation_id, lang, masked_text)
+                logger.info("Extracting intent/date/slot for conversation=%s lang=%s", conversation_id, lang)
                 extracted = self._llm.extract(
                     masked_text,
                     state=conv.state,

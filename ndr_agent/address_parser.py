@@ -35,9 +35,13 @@ _PREFIX_RE = re.compile(
 )
 
 _ADDRESS_HINT_RE = re.compile(
-    r"(?i)\b(?:flat|house|plot|sector|lane|street|road|apartments?|apt|nagar|colony|vihar|marg|cross|phase|block|floor|pincode|landmark|near)\b"
-    r"|पता|मकान|फ्लैट|गली|सेक्टर|पिनकोड|लैंडमार्क|के\s+पास"
-    r"|முகவரி|வீடு|தெரு|பின்கோடு|அருகில்"
+    r"(?i)\b(?:flat|house|plot|sector|lane|street|road|rd|apartments?|apt|tower|building|bldg|wing|floor|room|"
+    r"nagar|colony|nivas|niwas|vihar|enclave|marg|chowk|bazaar|bazar|cross|phase|block|society|residency|complex|"
+    r"heights|villa|chawl|gali|mohalla|gaon|village|office|shop|dukaan|dukan|store|showroom|mall|hospital|school|"
+    r"temple|mandir|masjid|station|metro|gate|pillar|pincode|pin\s*code|landmark|near(?:by)?|behind|opp(?:osite)?|"
+    r"beside|in\s+front\s+of|ke\s+paas|ke\s+pas|ke\s+samne|ke\s+saamne|ke\s+peeche|ke\s+piche|ke\s+bagal)\b"
+    r"|पता|मकान|फ्लैट|गली|सेक्टर|पिन\s*कोड|पिनकोड|लैंडमार्क|कॉलोनी|नगर|निवास|विहार|मार्ग|चौक|दुकान|ऑफिस|दफ्तर|भवन|मंजिल|गाँव|गांव|मोहल्ला|के\s+पास|के\s+सामने|के\s+पीछे|के\s+बगल"
+    r"|முகவரி|வீடு|தெரு|பின்\s*கோடு|பின்கோடு|அடையாளம்|காலனி|நகர்|நிவாஸ்|சாலை|அலுவலகம்|கடை|அருகில்|அருகே|எதிரில்|பின்னால்|பக்கத்தில்"
 )
 
 
@@ -81,7 +85,10 @@ def looks_like_address(text: str) -> bool:
     if not text or not text.strip():
         return False
     norm = normalize_digits(text.strip())
-    if _ADDRESS_HINT_RE.search(norm) and (any(ch.isdigit() for ch in norm) or "," in norm):
+    words = re.findall(r"\S+", norm)
+    if _ADDRESS_HINT_RE.search(norm) and (any(ch.isdigit() for ch in norm) or "," in norm or len(words) >= 3):
+        return True
+    if re.search(r"(?<!\d)\d{6}(?!\d)", norm) and len(words) >= 2:
         return True
     parsed = parse_address_fields(norm)
     return sum(1 for x in (parsed.line1, parsed.landmark, parsed.pincode) if x) >= 2
@@ -134,7 +141,7 @@ def parse_address_fields(text: str) -> ParsedAddress:
         working = updated
 
     line1: str | None = None
-    if len(working) >= 4 and (any(ch.isdigit() for ch in working) or "," in working):
+    if len(working) >= 4 and (any(ch.isdigit() for ch in working) or "," in working or _ADDRESS_HINT_RE.search(working)):
         line1 = working
 
     return ParsedAddress(

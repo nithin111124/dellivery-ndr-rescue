@@ -7,8 +7,88 @@ import re
 from typing import Iterable
 import unicodedata
 
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?[6-9]\d{9}(?!\d)|(?<!\d)\d{10}(?!\d)")
 _PINCODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")
+_DIGIT_PHONE_SPAN_RE = re.compile(
+    r"(?<!\d)(?:\(?\s*(?:\+?91|0)\s*\)?[\s.\-]*)?(?:[()\s.\-]*\d){10}(?!\d)"
+)
+
+_DIGIT_WORDS: dict[str, int] = {
+    # English
+    "zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    # Hinglish
+    "shunya": 0, "sifar": 0, "ek": 1, "do": 2, "teen": 3, "char": 4, "chaar": 4,
+    "paanch": 5, "panch": 5, "chhe": 6, "che": 6, "saat": 7, "sat": 7,
+    "aath": 8, "ath": 8, "nau": 9,
+    # Hindi Devanagari
+    "शून्य": 0, "सिफर": 0, "एक": 1, "दो": 2, "तीन": 3, "चार": 4,
+    "पांच": 5, "पाँच": 5, "छह": 6, "छे": 6, "सात": 7, "आठ": 8, "नौ": 9,
+    # Tamil
+    "பூஜ்ஜியம்": 0, "ஒன்று": 1, "இரண்டு": 2, "மூன்று": 3, "நான்கு": 4,
+    "ஐந்து": 5, "ஆறு": 6, "ஏழு": 7, "எட்டு": 8, "ஒன்பது": 9,
+}
+_MULTIPLIER_WORDS: dict[str, int] = {"double": 2, "triple": 3}
+_SPELLED_TOKEN_RE = re.compile(r"[^\s,;.\-()]+")
+
+
+def _mask_digit_phones(text: str) -> str:
+    """Mask 10-digit phones with spaces, hyphens, dots, brackets, or Indian-script digits."""
+    norm = normalize_digits(text)
+
+    def _repl(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(0))
+        if len(digits) == 10 or (len(digits) == 11 and digits.startswith("0")) or (len(digits) == 12 and digits.startswith("91")):
+            return "[PHONE]"
+        return match.group(0)
+
+    return _DIGIT_PHONE_SPAN_RE.sub(_repl, norm)
+
+
+def _mask_spelled_digit_sequences(text: str) -> str:
+    """Mask spelled-out digit sequences (>= 6 digits) in en, hinglish, hi, and ta."""
+    tokens = list(_SPELLED_TOKEN_RE.finditer(text))
+    if not tokens:
+        return text
+
+    spans_to_mask: list[tuple[int, int]] = []
+    i = 0
+    while i < len(tokens):
+        j = i
+        digit_count = 0
+        pending_mult = 1
+        while j < len(tokens):
+            if j > i:
+                between = text[tokens[j - 1].end() : tokens[j].start()]
+                if not re.fullmatch(r"[\s,;.\-()]*", between):
+                    break
+            tok = tokens[j].group(0).lower().strip(".,;:-()।!?")
+            if tok in _MULTIPLIER_WORDS:
+                pending_mult = _MULTIPLIER_WORDS[tok]
+                j += 1
+                continue
+            if tok in _DIGIT_WORDS:
+                digit_count += pending_mult
+                pending_mult = 1
+                j += 1
+                continue
+            break
+
+        if digit_count >= 6:
+            spans_to_mask.append((tokens[i].start(), tokens[j - 1].end()))
+            i = j
+        else:
+            i += 1
+
+    if not spans_to_mask:
+        return text
+    out: list[str] = []
+    last = 0
+    for start, end in spans_to_mask:
+        out.append(text[last:start])
+        out.append("[PHONE]")
+        last = end
+    out.append(text[last:])
+    return "".join(out)
 
 
 def normalize_digits(text: str) -> str:
@@ -94,10 +174,9 @@ class PIIMasker:
         for ph in self._phones:
             if ph:
                 masked = masked.replace(ph, "[PHONE]")
-        # Also detect phones written with Indian-script digits
-        norm_digits_text = normalize_digits(masked)
-        if _PHONE_RE.search(norm_digits_text):
-            masked = _PHONE_RE.sub("[PHONE]", norm_digits_text)
+        # Detect phones with spaces/hyphens/dots/brackets in any digit script, plus spelled-out digits
+        masked = _mask_digit_phones(masked)
+        masked = _mask_spelled_digit_sequences(masked)
 
         for addr in self._addresses:
             if addr:
