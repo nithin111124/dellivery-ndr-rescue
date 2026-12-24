@@ -474,14 +474,18 @@ def _compute_ops_metrics(
             median_resolve_seconds = (durations_sec[mid - 1] + durations_sec[mid]) / 2.0
 
     reattempt_count = len(reattempt_keys)
+    contacted_count = len(contacted_keys)
+    reattempt_scheduled_pct = round((reattempt_count / contacted_count) * 100.0, 1) if contacted_count > 0 else 0.0
     ai_cost_per_reattempt_inr: float | None = (
         (total_ai_cost_inr / reattempt_count) if reattempt_count > 0 else None
     )
 
     return {
-        "contacted": len(contacted_keys),
+        "contacted": contacted_count,
         "resolved": len(resolved_keys),
         "reattempt_scheduled": reattempt_count,
+        "reattempt_scheduled_pct": reattempt_scheduled_pct,
+        "reattempt_scheduled_pct_label": f"{reattempt_scheduled_pct:.1f}%",
         "needs_ops": len(needs_ops_only),
         "abusive_closed": len(abusive_only),
         "rescued": 0,

@@ -226,6 +226,7 @@ def render_ops_dashboard_html(
       <div class="metric"><div class="label">Contacted</div><div class="val">{_esc(metrics.get("contacted", 0))}</div><div class="sub">Unique AWB + attempt</div></div>
       <div class="metric"><div class="label">Resolved</div><div class="val">{_esc(metrics.get("resolved", 0))}</div><div class="sub">Confirmed outcome or opt-out</div></div>
       <div class="metric"><div class="label">Re-attempt Scheduled</div><div class="val">{_esc(metrics.get("reattempt_scheduled", 0))}</div><div class="sub">Separate from rescued</div></div>
+      <div class="metric"><div class="label">Re-attempt Scheduled % of Contacted</div><div class="val">{_esc(metrics.get("reattempt_scheduled_pct_label", "0.0%"))}</div><div class="sub">Proxy only — not actual rescues</div></div>
       <div class="metric"><div class="label">Rescued % (Delivered)</div><div class="val">{_esc(metrics.get("rescued_pct_label"))}</div><div class="sub">Delivery status: {_esc(metrics.get("delivery_status_label"))}</div></div>
       <div class="metric"><div class="label">Needs Ops (Unresolved)</div><div class="val">{_esc(metrics.get("needs_ops", 0))}</div></div>
       <div class="metric"><div class="label">Abusive Closes (Unresolved)</div><div class="val">{_esc(metrics.get("abusive_closed", 0))}</div></div>
