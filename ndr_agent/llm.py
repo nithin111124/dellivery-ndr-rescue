@@ -30,6 +30,21 @@ class ExtractionResult:
     weekday: str | None = None
     slot: str | None = None
     has_condition: bool = False
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    model_used: str | None = None
+
+
+def estimate_gemini_cost_inr(model_name: str | None, prompt_tokens: int, completion_tokens: int) -> float:
+    """Estimate Gemini API cost in INR from recorded token counts (USD/1M * 85 INR)."""
+    name = (model_name or "").lower()
+    if "lite" in name:
+        usd_in, usd_out = 0.075, 0.30
+    else:
+        usd_in, usd_out = 0.10, 0.40
+    usd = (max(0, prompt_tokens) * usd_in + max(0, completion_tokens) * usd_out) / 1_000_000.0
+    return usd * 85.0
 
 
 class LLMExtractor(Protocol):
@@ -201,7 +216,22 @@ class GeminiExtractor:
                 parsed = json.loads(text)
                 if not isinstance(parsed, dict):
                     raise LLMExtractionError("Gemini returned non-object JSON")
-                return _parse_extraction_payload(parsed)
+                res = _parse_extraction_payload(parsed)
+                usage = body.get("usageMetadata") or {}
+                pt = int(usage.get("promptTokenCount") or 0)
+                ct = int(usage.get("candidatesTokenCount") or 0)
+                tt = int(usage.get("totalTokenCount") or (pt + ct))
+                return ExtractionResult(
+                    intent=res.intent,
+                    day_offset=res.day_offset,
+                    weekday=res.weekday,
+                    slot=res.slot,
+                    has_condition=res.has_condition,
+                    prompt_tokens=pt,
+                    completion_tokens=ct,
+                    total_tokens=tt,
+                    model_used=model_name,
+                )
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 if attempt < self._max_retries and not isinstance(exc, httpx.HTTPStatusError):
                     time.sleep((2.0 ** attempt) * 1.0)

@@ -201,6 +201,7 @@ class OutreachWorker:
                             reason_code=str(ndr.get("reason_code") or "CUSTOMER_NOT_REACHABLE").strip().upper(),
                             ndr_city=address.get("city") or ndr.get("city"),
                             ndr_pincode=str(address.get("pincode") or ndr.get("pincode") or "").strip() or None,
+                            ndr_attempted_at=str(ndr.get("attempted_at") or "").strip() or None,
                             pending_action=pending_action,
                             greeting=greeting,
                             now_iso=now_iso,

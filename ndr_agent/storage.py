@@ -38,6 +38,7 @@ class ConversationRecord:
     proposed_rto_reason: str | None = None
     ndr_city: str | None = None
     ndr_pincode: str | None = None
+    ndr_attempted_at: str | None = None
     idempotency_key: str | None = None
     action_fingerprint: str | None = None
     needs_ops: bool = False
@@ -94,12 +95,24 @@ class AgentStore(Protocol):
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
+        ndr_attempted_at: str | None = None,
         pending_action: str | None = None,
         started_by: str = "eval",
     ) -> ConversationRecord: ...
     def get_conversation(self, conversation_id: str) -> ConversationRecord | None: ...
     def get_conversation_by_token(self, chat_token: str) -> ConversationRecord | None: ...
     def get_latest_conversation_by_awb(self, awb: str) -> ConversationRecord | None: ...
+    def list_conversations(
+        self,
+        *,
+        filter_mode: str = "needs_attention",
+        state: str | None = None,
+        reason_code: str | None = None,
+        language: str | None = None,
+        search: str | None = None,
+        limit: int = 100,
+    ) -> list[ConversationRecord]: ...
+    def get_ops_metrics(self) -> dict[str, Any]: ...
     def update_conversation(
         self,
         conversation_id: str,
@@ -160,6 +173,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     proposed_rto_reason TEXT,
     ndr_city            TEXT,
     ndr_pincode         TEXT,
+    ndr_attempted_at    TEXT,
     idempotency_key     TEXT,
     action_fingerprint  TEXT,
     needs_ops           INTEGER NOT NULL DEFAULT 0,
@@ -237,6 +251,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     proposed_rto_reason TEXT,
     ndr_city            TEXT,
     ndr_pincode         TEXT,
+    ndr_attempted_at    TEXT,
     idempotency_key     TEXT,
     action_fingerprint  TEXT,
     needs_ops           BOOLEAN NOT NULL DEFAULT FALSE,
@@ -308,6 +323,7 @@ def _row_to_conv(row: Any) -> ConversationRecord:
         proposed_rto_reason=row["proposed_rto_reason"],
         ndr_city=row["ndr_city"],
         ndr_pincode=row["ndr_pincode"],
+        ndr_attempted_at=row["ndr_attempted_at"] if "ndr_attempted_at" in row.keys() else None,
         idempotency_key=row["idempotency_key"],
         action_fingerprint=row["action_fingerprint"],
         needs_ops=bool(row["needs_ops"]),
@@ -344,6 +360,145 @@ def _row_to_event(row: Any) -> ShipmentEventRecord:
     )
 
 
+_REATTEMPT_CONFIRMED_EVENTS = frozenset(
+    {"tms_reattempt_confirmed", "tms_reattempt_confirmed_via_timeline", "tms_reattempt_confirmed_on_resume"}
+)
+_CONFIRMED_OUTCOME_EVENTS = _REATTEMPT_CONFIRMED_EVENTS | frozenset(
+    {
+        "tms_update_address_confirmed",
+        "tms_update_address_confirmed_via_timeline",
+        "tms_update_address_confirmed_on_resume",
+        "tms_switch_payment_mode_confirmed",
+        "tms_switch_payment_mode_confirmed_via_timeline",
+        "tms_switch_payment_mode_confirmed_on_resume",
+        "tms_mark_rto_confirmed",
+        "tms_mark_rto_confirmed_via_timeline",
+        "tms_mark_rto_confirmed_on_resume",
+    }
+)
+_RESOLVED_TIMELINE_EVENTS = _CONFIRMED_OUTCOME_EVENTS | frozenset({"opted_out"})
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _compute_ops_metrics(
+    conversations: list[ConversationRecord],
+    events: list[ShipmentEventRecord],
+) -> dict[str, Any]:
+    """Compute per-(awb, attempt_no) metrics strictly from timeline events and conversation metadata."""
+    from .llm import estimate_gemini_cost_inr
+
+    conv_by_id: dict[str, ConversationRecord] = {c.conversation_id: c for c in conversations}
+    contacted_keys: set[tuple[str, int]] = set()
+    resolved_at_by_key: dict[tuple[str, int], datetime] = {}
+    start_at_by_key: dict[tuple[str, int], datetime] = {}
+    reattempt_keys: set[tuple[str, int]] = set()
+    needs_ops_keys: set[tuple[str, int]] = set()
+    abusive_closed_keys: set[tuple[str, int]] = set()
+
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    total_ai_cost_inr = 0.0
+
+    for conv in conversations:
+        key = (conv.awb, conv.attempt_no)
+        start_dt = _parse_iso_dt(conv.ndr_attempted_at) or _parse_iso_dt(conv.created_at)
+        if start_dt is not None and key not in start_at_by_key:
+            start_at_by_key[key] = start_dt
+
+    for ev in events:
+        conv = conv_by_id.get(ev.conversation_id) if ev.conversation_id else None
+        if conv is not None:
+            key = (conv.awb, conv.attempt_no)
+        else:
+            attempt = ev.details.get("attempt_no")
+            try:
+                attempt_no = int(attempt) if attempt is not None else 1
+            except (TypeError, ValueError):
+                attempt_no = 1
+            key = (ev.awb, attempt_no)
+
+        ev_dt = _parse_iso_dt(ev.created_at)
+        if ev.event_type == "conversation_started":
+            contacted_keys.add(key)
+        elif ev.event_type in _RESOLVED_TIMELINE_EVENTS:
+            contacted_keys.add(key)
+            if ev.event_type in _REATTEMPT_CONFIRMED_EVENTS:
+                reattempt_keys.add(key)
+            if ev_dt is not None and key not in resolved_at_by_key:
+                resolved_at_by_key[key] = ev_dt
+        elif ev.event_type == "flagged_for_ops":
+            contacted_keys.add(key)
+            needs_ops_keys.add(key)
+        elif ev.event_type == "closed_politely_abuse":
+            contacted_keys.add(key)
+            abusive_closed_keys.add(key)
+        elif ev.event_type == "llm_usage":
+            pt = int(ev.details.get("prompt_tokens") or 0)
+            ct = int(ev.details.get("completion_tokens") or 0)
+            tt = int(ev.details.get("total_tokens") or (pt + ct))
+            prompt_tokens += pt
+            completion_tokens += ct
+            total_tokens += tt
+            total_ai_cost_inr += estimate_gemini_cost_inr(str(ev.details.get("model") or ""), pt, ct)
+
+    resolved_keys = set(resolved_at_by_key.keys())
+    needs_ops_only = needs_ops_keys - resolved_keys
+    abusive_only = abusive_closed_keys - resolved_keys
+
+    durations_sec: list[float] = []
+    for key, res_dt in resolved_at_by_key.items():
+        start_dt = start_at_by_key.get(key)
+        if start_dt is not None:
+            diff = (res_dt - start_dt).total_seconds()
+            if diff >= 0:
+                durations_sec.append(diff)
+    durations_sec.sort()
+    median_resolve_seconds: float | None = None
+    if durations_sec:
+        mid = len(durations_sec) // 2
+        if len(durations_sec) % 2 == 1:
+            median_resolve_seconds = durations_sec[mid]
+        else:
+            median_resolve_seconds = (durations_sec[mid - 1] + durations_sec[mid]) / 2.0
+
+    reattempt_count = len(reattempt_keys)
+    ai_cost_per_reattempt_inr: float | None = (
+        (total_ai_cost_inr / reattempt_count) if reattempt_count > 0 else None
+    )
+
+    return {
+        "contacted": len(contacted_keys),
+        "resolved": len(resolved_keys),
+        "reattempt_scheduled": reattempt_count,
+        "needs_ops": len(needs_ops_only),
+        "abusive_closed": len(abusive_only),
+        "rescued": 0,
+        "rescued_pct_label": "Not available from sandbox",
+        "delivery_status_label": "Not available from sandbox",
+        "median_resolve_seconds": median_resolve_seconds,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "total_ai_cost_inr_estimate": round(total_ai_cost_inr, 4),
+        "cost_per_rescue_label": "Not enough data",
+        "ai_cost_per_reattempt_inr_estimate": (
+            round(ai_cost_per_reattempt_inr, 4) if ai_cost_per_reattempt_inr is not None else None
+        ),
+    }
+
+
 class SQLiteAgentStore:
     """Thread-safe SQLite store for conversations, opt-outs, and shipment timelines."""
 
@@ -376,6 +531,7 @@ class SQLiteAgentStore:
                 ("proposed_rto_reason", "TEXT"),
                 ("ndr_city", "TEXT"),
                 ("ndr_pincode", "TEXT"),
+                ("ndr_attempted_at", "TEXT"),
                 ("human_takeover", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("last_customer_reply_at", "TEXT"),
                 ("chat_token", "TEXT"),
@@ -436,6 +592,7 @@ class SQLiteAgentStore:
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
+        ndr_attempted_at: str | None = None,
         pending_action: str | None = None,
         started_by: str = "eval",
     ) -> ConversationRecord:
@@ -448,9 +605,9 @@ class SQLiteAgentStore:
                     conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
-                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
+                    ndr_city, ndr_pincode, ndr_attempted_at, idempotency_key, action_fingerprint, needs_ops,
                     chat_token, started_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -463,6 +620,7 @@ class SQLiteAgentStore:
                     pending_action,
                     ndr_city,
                     ndr_pincode,
+                    ndr_attempted_at,
                     token,
                     started_by,
                     now,
@@ -651,6 +809,7 @@ class SQLiteAgentStore:
         reason_code: str,
         ndr_city: str | None,
         ndr_pincode: str | None,
+        ndr_attempted_at: str | None = None,
         pending_action: str | None,
         greeting: str,
         now_iso: str,
@@ -693,9 +852,9 @@ class SQLiteAgentStore:
                     conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
-                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
+                    ndr_city, ndr_pincode, ndr_attempted_at, idempotency_key, action_fingerprint, needs_ops,
                     human_takeover, last_customer_reply_at, chat_token, started_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 0, 0, NULL, ?, 'outreach', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, 0, 0, NULL, ?, 'outreach', ?, ?)
                 """,
                 (
                     conversation_id,
@@ -708,6 +867,7 @@ class SQLiteAgentStore:
                     pending_action,
                     ndr_city,
                     ndr_pincode,
+                    ndr_attempted_at,
                     token,
                     now_iso,
                     now_iso,
@@ -881,6 +1041,79 @@ class SQLiteAgentStore:
 
         self._run_immediate(_tx)
 
+    def list_conversations(
+        self,
+        *,
+        filter_mode: str = "needs_attention",
+        state: str | None = None,
+        reason_code: str | None = None,
+        language: str | None = None,
+        search: str | None = None,
+        limit: int = 100,
+    ) -> list[ConversationRecord]:
+        where_sql, params = _build_conversation_where(
+            "?",
+            bool_true="1",
+            filter_mode=filter_mode,
+            state=state,
+            reason_code=reason_code,
+            language=language,
+            search=search,
+        )
+        sql = f"SELECT * FROM conversations {where_sql} ORDER BY updated_at DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [_row_to_conv(r) for r in rows]
+
+    def get_ops_metrics(self) -> dict[str, Any]:
+        with self._lock:
+            conv_rows = self._conn.execute("SELECT * FROM conversations").fetchall()
+            ev_rows = self._conn.execute("SELECT * FROM shipment_events ORDER BY id ASC").fetchall()
+        convs = [_row_to_conv(r) for r in conv_rows]
+        events = [_row_to_event(r) for r in ev_rows]
+        return _compute_ops_metrics(convs, events)
+
+
+def _build_conversation_where(
+    ph: str,
+    *,
+    bool_true: str,
+    filter_mode: str,
+    state: str | None,
+    reason_code: str | None,
+    language: str | None,
+    search: str | None,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    mode = (filter_mode or "needs_attention").strip().lower()
+    if mode == "needs_attention":
+        clauses.append(f"(needs_ops = {bool_true} OR human_takeover = {bool_true} OR state = 'NEEDS_OPS')")
+    elif mode == "resolved":
+        clauses.append("state IN ('CONFIRMED', 'OPTED_OUT')")
+    elif mode == "active":
+        clauses.append("state NOT IN ('CONFIRMED', 'OPTED_OUT', 'NEEDS_OPS', 'CLOSED_POLITELY')")
+    elif mode == "abusive_closed":
+        clauses.append("state = 'CLOSED_POLITELY'")
+
+    if state and state.strip():
+        clauses.append(f"state = {ph}")
+        params.append(state.strip().upper())
+    if reason_code and reason_code.strip():
+        clauses.append(f"reason_code = {ph}")
+        params.append(reason_code.strip().upper())
+    if language and language.strip():
+        clauses.append(f"language = {ph}")
+        params.append(language.strip().lower())
+    if search and search.strip():
+        q = f"%{search.strip().lower()}%"
+        clauses.append(f"(LOWER(awb) LIKE {ph} OR LOWER(conversation_id) LIKE {ph})")
+        params.extend([q, q])
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
+
 
 class PostgresAgentStore:
     """Thread-safe Postgres store for conversations, opt-outs, and shipment timelines."""
@@ -913,6 +1146,7 @@ class PostgresAgentStore:
                     ("proposed_rto_reason", "TEXT"),
                     ("ndr_city", "TEXT"),
                     ("ndr_pincode", "TEXT"),
+                    ("ndr_attempted_at", "TEXT"),
                     ("human_takeover", "BOOLEAN NOT NULL DEFAULT FALSE"),
                     ("last_customer_reply_at", "TEXT"),
                     ("chat_token", "TEXT"),
@@ -977,6 +1211,7 @@ class PostgresAgentStore:
         reason_code: str = "CUSTOMER_NOT_REACHABLE",
         ndr_city: str | None = None,
         ndr_pincode: str | None = None,
+        ndr_attempted_at: str | None = None,
         pending_action: str | None = None,
         started_by: str = "eval",
     ) -> ConversationRecord:
@@ -989,9 +1224,9 @@ class PostgresAgentStore:
                     conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
-                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
+                    ndr_city, ndr_pincode, ndr_attempted_at, idempotency_key, action_fingerprint, needs_ops,
                     chat_token, started_by, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, %s, NULL, NULL, FALSE, %s, %s, %s, %s)
                 """,
                 (
                     conversation_id,
@@ -1004,6 +1239,7 @@ class PostgresAgentStore:
                     pending_action,
                     ndr_city,
                     ndr_pincode,
+                    ndr_attempted_at,
                     token,
                     started_by,
                     now,
@@ -1186,6 +1422,7 @@ class PostgresAgentStore:
         reason_code: str,
         ndr_city: str | None,
         ndr_pincode: str | None,
+        ndr_attempted_at: str | None = None,
         pending_action: str | None,
         greeting: str,
         now_iso: str,
@@ -1224,9 +1461,9 @@ class PostgresAgentStore:
                     conversation_id, awb, attempt_no, phone_hash, state, language, reason_code,
                     pending_action, proposed_date, proposed_slot, proposed_line1,
                     proposed_landmark, proposed_city, proposed_pincode, proposed_rto_reason,
-                    ndr_city, ndr_pincode, idempotency_key, action_fingerprint, needs_ops,
+                    ndr_city, ndr_pincode, ndr_attempted_at, idempotency_key, action_fingerprint, needs_ops,
                     human_takeover, last_customer_reply_at, chat_token, started_by, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, FALSE, FALSE, NULL, %s, 'outreach', %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, %s, %s, %s, NULL, NULL, FALSE, FALSE, NULL, %s, 'outreach', %s, %s)
                 """,
                 (
                     conversation_id,
@@ -1239,6 +1476,7 @@ class PostgresAgentStore:
                     pending_action,
                     ndr_city,
                     ndr_pincode,
+                    ndr_attempted_at,
                     token,
                     now_iso,
                     now_iso,
@@ -1415,6 +1653,44 @@ class PostgresAgentStore:
             )
 
         self._run_tx(_tx)
+
+    def list_conversations(
+        self,
+        *,
+        filter_mode: str = "needs_attention",
+        state: str | None = None,
+        reason_code: str | None = None,
+        language: str | None = None,
+        search: str | None = None,
+        limit: int = 100,
+    ) -> list[ConversationRecord]:
+        where_sql, params = _build_conversation_where(
+            "%s",
+            bool_true="TRUE",
+            filter_mode=filter_mode,
+            state=state,
+            reason_code=reason_code,
+            language=language,
+            search=search,
+        )
+        sql = f"SELECT * FROM conversations {where_sql} ORDER BY updated_at DESC LIMIT %s"
+        params.append(max(1, min(int(limit), 500)))
+
+        def _tx(cur) -> list[ConversationRecord]:
+            cur.execute(sql, tuple(params))
+            return [_row_to_conv(r) for r in cur.fetchall()]
+
+        return self._run_tx(_tx)
+
+    def get_ops_metrics(self) -> dict[str, Any]:
+        def _tx(cur) -> dict[str, Any]:
+            cur.execute("SELECT * FROM conversations")
+            convs = [_row_to_conv(r) for r in cur.fetchall()]
+            cur.execute("SELECT * FROM shipment_events ORDER BY id ASC")
+            events = [_row_to_event(r) for r in cur.fetchall()]
+            return _compute_ops_metrics(convs, events)
+
+        return self._run_tx(_tx)
 
 
 def create_agent_store(

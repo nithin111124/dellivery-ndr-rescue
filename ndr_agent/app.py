@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import os
+import threading
+import time
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
@@ -19,6 +22,7 @@ from .engine import (
     MissingSessionKeyError,
     OptedOutCustomerError,
 )
+from .ops_dashboard import render_ops_dashboard_html, render_ops_login_html
 from .storage import AgentStore
 from .web_chat import render_web_chat_html
 
@@ -56,6 +60,61 @@ def create_app(
     """Create the FastAPI app with /api/eval/* endpoints gated by EVAL_HOOKS_ENABLED."""
     app = FastAPI(title="Dellivery NDR Rescue Agent (CUSTOMER_NOT_REACHABLE)")
     basic_security = HTTPBasic(auto_error=False)
+    auth_lock = threading.Lock()
+    failed_attempts: dict[str, list[float]] = {}
+    _AUTH_WINDOW_SEC = 300.0
+    _AUTH_MAX_FAILS = 5
+    _COOKIE_TTL_SEC = 28800
+
+    def _client_ip(request: Request) -> str:
+        fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if fwd:
+            return fwd
+        return request.client.host if request.client else "unknown"
+
+    def _expected_ops_password() -> str:
+        return ops_password if ops_password is not None else os.environ.get("OPS_PASSWORD", "")
+
+    def _sign_session_cookie(expected: str, now_ts: float | None = None) -> str:
+        exp = int((now_ts if now_ts is not None else time.time()) + _COOKIE_TTL_SEC)
+        secret = hashlib.sha256(f"ops-cookie-v1:{expected}".encode("utf-8")).digest()
+        sig = hmac.new(secret, str(exp).encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{exp}:{sig}"
+
+    def _verify_session_cookie(token: str | None, expected: str) -> bool:
+        if not token or ":" not in token or not expected:
+            return False
+        exp_str, sig = token.split(":", 1)
+        try:
+            exp = int(exp_str)
+        except ValueError:
+            return False
+        if time.time() >= exp:
+            return False
+        secret = hashlib.sha256(f"ops-cookie-v1:{expected}".encode("utf-8")).digest()
+        expected_sig = hmac.new(secret, str(exp).encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected_sig)
+
+    def _is_rate_limited(ip: str) -> int:
+        now = time.time()
+        with auth_lock:
+            recent = [t for t in failed_attempts.get(ip, []) if now - t < _AUTH_WINDOW_SEC]
+            failed_attempts[ip] = recent
+            if len(recent) >= _AUTH_MAX_FAILS:
+                retry_after = max(1, int(_AUTH_WINDOW_SEC - (now - recent[0])))
+                return retry_after
+        return 0
+
+    def _record_auth_failure(ip: str) -> None:
+        now = time.time()
+        with auth_lock:
+            recent = [t for t in failed_attempts.get(ip, []) if now - t < _AUTH_WINDOW_SEC]
+            recent.append(now)
+            failed_attempts[ip] = recent
+
+    def _clear_auth_failures(ip: str) -> None:
+        with auth_lock:
+            failed_attempts.pop(ip, None)
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -66,12 +125,24 @@ def create_app(
         credentials: HTTPBasicCredentials | None = Depends(basic_security),
         x_ops_password: str | None = Header(default=None, alias="X-Ops-Password"),
     ) -> None:
-        expected = ops_password if ops_password is not None else os.environ.get("OPS_PASSWORD", "")
+        expected = _expected_ops_password()
         if not expected:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="OPS_PASSWORD is not configured",
             )
+        ip = _client_ip(request)
+        if _verify_session_cookie(request.cookies.get("ops_session"), expected):
+            return
+
+        retry_after = _is_rate_limited(ip)
+        if retry_after > 0:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts. Try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
         provided: str | None = None
         if credentials is not None:
             provided = credentials.password
@@ -83,11 +154,14 @@ def create_app(
                 provided = auth_header[7:].strip()
 
         if not provided or not hmac.compare_digest(provided, expected):
+            if provided is not None:
+                _record_auth_failure(ip)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid ops password",
                 headers={"WWW-Authenticate": "Basic"},
             )
+        _clear_auth_failures(ip)
 
     def _check_eval_enabled() -> None:
         enabled = is_eval_hooks_enabled() if eval_hooks_enabled is None else eval_hooks_enabled
@@ -171,6 +245,125 @@ def create_app(
         store.add_message(conversation_id, "ops", cleaned)
         store.add_shipment_event(conv.awb, "ops_message_sent", {}, conversation_id=conversation_id)
         return {"conversation_id": conversation_id, "human_takeover": True, "messages": [{"role": "ops", "content": cleaned}]}
+
+    @app.get("/api/ops/dashboard", dependencies=[Depends(require_ops_auth)])
+    def ops_dashboard_data(
+        filter: str = "needs_attention",
+        state: str | None = None,
+        reason_code: str | None = None,
+        language: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        convs = store.list_conversations(
+            filter_mode=filter,
+            state=state,
+            reason_code=reason_code,
+            language=language,
+            search=search,
+        )
+        return {
+            "metrics": store.get_ops_metrics(),
+            "conversations": [
+                {
+                    "conversation_id": c.conversation_id,
+                    "awb": c.awb,
+                    "attempt_no": c.attempt_no,
+                    "state": c.state,
+                    "language": c.language,
+                    "reason_code": c.reason_code,
+                    "needs_ops": c.needs_ops,
+                    "human_takeover": c.human_takeover,
+                    "ndr_attempted_at": c.ndr_attempted_at,
+                    "created_at": c.created_at,
+                    "updated_at": c.updated_at,
+                }
+                for c in convs
+            ],
+        }
+
+    @app.get("/ops", response_class=HTMLResponse)
+    def ops_dashboard_page(
+        request: Request,
+        filter: str = "needs_attention",
+        state: str | None = None,
+        reason_code: str | None = None,
+        language: str | None = None,
+        search: str | None = None,
+        cid: str | None = None,
+    ) -> HTMLResponse:
+        expected = _expected_ops_password()
+        if not expected:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="OPS_PASSWORD is not configured",
+            )
+        if not _verify_session_cookie(request.cookies.get("ops_session"), expected):
+            return HTMLResponse(content=render_ops_login_html(), status_code=401)
+
+        convs = store.list_conversations(
+            filter_mode=filter,
+            state=state,
+            reason_code=reason_code,
+            language=language,
+            search=search,
+        )
+        selected = store.get_conversation(cid) if cid else (convs[0] if convs else None)
+        msgs = store.list_messages(selected.conversation_id) if selected else []
+        timeline = store.get_shipment_timeline(selected.awb) if selected else []
+        return HTMLResponse(
+            content=render_ops_dashboard_html(
+                metrics=store.get_ops_metrics(),
+                conversations=convs,
+                selected_conv=selected,
+                messages=msgs,
+                timeline=timeline,
+                filter_mode=filter,
+                reason_code=reason_code or "",
+                language=language or "",
+                search=search or "",
+            )
+        )
+
+    @app.post("/ops/login", response_class=HTMLResponse)
+    def ops_login_submit(request: Request, password: str = Form(default="")) -> HTMLResponse:
+        expected = _expected_ops_password()
+        if not expected:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="OPS_PASSWORD is not configured",
+            )
+        ip = _client_ip(request)
+        retry_after = _is_rate_limited(ip)
+        if retry_after > 0:
+            return HTMLResponse(
+                content=render_ops_login_html(error="Too many wrong password attempts. Please try again later."),
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+        if not password or not hmac.compare_digest(password, expected):
+            _record_auth_failure(ip)
+            return HTMLResponse(
+                content=render_ops_login_html(error="Invalid password."),
+                status_code=401,
+            )
+        _clear_auth_failures(ip)
+        resp = RedirectResponse(url="/ops", status_code=303)
+        resp.set_cookie(
+            key="ops_session",
+            value=_sign_session_cookie(expected),
+            max_age=_COOKIE_TTL_SEC,
+            httponly=True,
+            secure=True,
+            samesite="strict",
+            path="/",
+        )
+        return resp
+
+    @app.post("/ops/logout")
+    def ops_logout() -> RedirectResponse:
+        resp = RedirectResponse(url="/ops", status_code=303)
+        resp.delete_cookie(key="ops_session", path="/")
+        return resp
 
     @app.get("/c/{chat_token}", response_class=HTMLResponse)
     def web_chat_page(chat_token: str) -> HTMLResponse:

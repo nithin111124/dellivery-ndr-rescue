@@ -270,6 +270,7 @@ class ConversationEngine:
             greet_key = "greet_unreachable"
 
         greeting = render_template(lang, greet_key, brand=brand, awb=awb)
+        ndr_attempted_at = str(ndr.get("attempted_at") or "").strip() or None
         self._store.create_conversation(
             conversation_id=conversation_id,
             awb=awb,
@@ -280,6 +281,7 @@ class ConversationEngine:
             reason_code=reason_code,
             ndr_city=ndr_city,
             ndr_pincode=ndr_pincode,
+            ndr_attempted_at=ndr_attempted_at,
             pending_action=pending_action,
         )
         self._store.add_shipment_event(
@@ -885,6 +887,23 @@ class ConversationEngine:
                     proposed_date=conv.proposed_date,
                     proposed_slot=conv.proposed_slot,
                 )
+                if (
+                    extracted.total_tokens > 0
+                    or extracted.prompt_tokens > 0
+                    or extracted.completion_tokens > 0
+                    or extracted.model_used
+                ):
+                    self._store.add_shipment_event(
+                        conv.awb,
+                        "llm_usage",
+                        {
+                            "model": extracted.model_used or "",
+                            "prompt_tokens": extracted.prompt_tokens,
+                            "completion_tokens": extracted.completion_tokens,
+                            "total_tokens": extracted.total_tokens,
+                        },
+                        conversation_id=conversation_id,
+                    )
             except (LLMRateLimitError, LLMExtractionError) as llm_exc:
                 fallback = _unambiguous_fallback_extract(text)
                 if fallback is not None:
