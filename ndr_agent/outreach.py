@@ -23,8 +23,9 @@ from .engine import (
 )
 from .i18n import normalize_preferred_language
 from .pii import hash_phone
-from .storage import AgentStore
+from .storage import AgentStore, ConversationRecord
 from .templates import render_template
+from .voice import TelnyxVoiceClient, TelnyxVoiceError, is_voice_enabled
 
 logger = logging.getLogger("ndr_agent.outreach")
 
@@ -63,6 +64,58 @@ def _initial_state_and_greeting(ndr: dict[str, Any]) -> tuple[str, str | None, s
     return init_state, pending_action, lang, greeting
 
 
+def trigger_voice_reminder(
+    *,
+    store: AgentStore,
+    voice_client: TelnyxVoiceClient,
+    conv: ConversationRecord,
+    now_iso: str,
+) -> tuple[bool, str]:
+    """Place at most one voice reminder call for (awb, attempt_no), respecting all skip rules."""
+    if conv.state in RESOLVED_STATES:
+        return False, "Conversation already resolved"
+    if conv.human_takeover:
+        return False, "Conversation taken over by ops"
+    if store.is_phone_opted_out(conv.phone_hash):
+        return False, "Customer opted out"
+    if not voice_client.is_configured():
+        return False, "Telnyx voice is not configured"
+    if not store.claim_voice_call(
+        awb=conv.awb,
+        attempt_no=conv.attempt_no,
+        conversation_id=conv.conversation_id,
+        phone_hash=conv.phone_hash,
+        now_iso=now_iso,
+    ):
+        return False, "Voice call already attempted for this shipment and attempt"
+    try:
+        res = voice_client.place_reminder_call(
+            conversation_id=conv.conversation_id,
+            awb=conv.awb,
+            attempt_no=conv.attempt_no,
+            language=conv.language,
+        )
+        store.add_shipment_event(
+            conv.awb,
+            "voice_call_initiated",
+            {
+                "attempt_no": conv.attempt_no,
+                "language": conv.language,
+                "call_control_id": res.get("call_control_id"),
+            },
+            conversation_id=conv.conversation_id,
+        )
+        return True, "initiated"
+    except (TelnyxVoiceError, Exception) as exc:
+        store.add_shipment_event(
+            conv.awb,
+            "voice_call_failed",
+            {"attempt_no": conv.attempt_no, "error": type(exc).__name__},
+            conversation_id=conv.conversation_id,
+        )
+        return False, f"Voice call failed: {type(exc).__name__}"
+
+
 class OutreachWorker:
     """Polls open NDRs and runs 2h reminder + ops handoff without LLM calls."""
 
@@ -78,6 +131,9 @@ class OutreachWorker:
         ops_handoff_wait_seconds: float | None = None,
         max_new_per_cycle: int | None = None,
         reserve_for_live: int = 10,
+        voice_client: TelnyxVoiceClient | None = None,
+        voice_enabled: bool | None = None,
+        voice_wait_seconds: float | None = None,
     ) -> None:
         self._tms = tms_client
         self._store = store
@@ -104,13 +160,21 @@ class OutreachWorker:
             else os.environ.get("MAX_NEW_PER_CYCLE", "20")
         )
         self.reserve_for_live = int(reserve_for_live)
+        self._voice_client = voice_client
+        self._voice_enabled = voice_enabled
+        default_voice_wait = min(3600.0, self.ops_handoff_wait_seconds * 0.5)
+        self.voice_wait_seconds = float(
+            voice_wait_seconds
+            if voice_wait_seconds is not None
+            else os.environ.get("VOICE_WAIT_SECONDS", str(default_voice_wait))
+        )
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
     def run_once(self) -> dict[str, int]:
         """Run one safe outreach + reminder/handoff cycle (never raises)."""
-        stats = {"started": 0, "reminded": 0, "ops_flagged": 0, "skipped_budget": 0}
+        stats = {"started": 0, "reminded": 0, "voice_called": 0, "ops_flagged": 0, "skipped_budget": 0}
         now_dt = self._now_fn()
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
@@ -248,6 +312,20 @@ class OutreachWorker:
                                     now_iso=now_iso,
                                 )
                                 stats["ops_flagged"] += 1
+                            elif (
+                                elapsed >= self.voice_wait_seconds
+                                and job.voice_called_at is None
+                                and (self._voice_enabled if self._voice_enabled is not None else is_voice_enabled())
+                                and self._voice_client is not None
+                            ):
+                                ok, _ = trigger_voice_reminder(
+                                    store=self._store,
+                                    voice_client=self._voice_client,
+                                    conv=conv,
+                                    now_iso=now_iso,
+                                )
+                                if ok:
+                                    stats["voice_called"] += 1
                     else:
                         # Customer replied and then went silent mid-conversation -> flag for ops after wait
                         last_act = _parse_iso(conv.last_customer_reply_at)

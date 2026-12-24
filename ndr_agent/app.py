@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
 import os
 import threading
 import time
@@ -23,7 +25,15 @@ from .engine import (
     OptedOutCustomerError,
 )
 from .ops_dashboard import format_ist_ts, render_ops_dashboard_html, render_ops_login_html
+from .outreach import trigger_voice_reminder
 from .storage import AgentStore
+from .voice import (
+    TelnyxVoiceClient,
+    TelnyxVoiceError,
+    decode_client_state,
+    is_voice_enabled,
+    verify_telnyx_signature,
+)
 from .web_chat import render_web_chat_html
 
 
@@ -56,6 +66,9 @@ def create_app(
     store: AgentStore,
     eval_hooks_enabled: bool | None = None,
     ops_password: str | None = None,
+    voice_client: TelnyxVoiceClient | None = None,
+    voice_enabled: bool | None = None,
+    telnyx_public_key: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI app with /api/eval/* endpoints gated by EVAL_HOOKS_ENABLED."""
     app = FastAPI(title="Dellivery NDR Rescue Agent (CUSTOMER_NOT_REACHABLE)")
@@ -435,6 +448,92 @@ def create_app(
         except MissingSessionKeyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/api/ops/shipments/{awb}/voice-call", dependencies=[Depends(require_ops_auth)])
+    def ops_trigger_voice_call(awb: str) -> dict[str, Any]:
+        enabled = is_voice_enabled() if voice_enabled is None else voice_enabled
+        if not enabled:
+            raise HTTPException(status_code=409, detail="VOICE_ENABLED is off")
+        if voice_client is None:
+            raise HTTPException(status_code=503, detail="Voice client is not configured")
+        conv = store.get_latest_conversation_by_awb(awb)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="No conversation found for AWB")
+        ok, reason = trigger_voice_reminder(
+            store=store,
+            voice_client=voice_client,
+            conv=conv,
+            now_iso=datetime.now(timezone.utc).isoformat(),
+        )
+        if not ok:
+            status_code = 502 if reason.startswith("Voice call failed:") else 409
+            raise HTTPException(status_code=status_code, detail=reason)
+        return {"awb": conv.awb, "attempt_no": conv.attempt_no, "status": "initiated"}
+
+    @app.post("/telnyx/webhook")
+    async def telnyx_webhook(request: Request) -> dict[str, str]:
+        raw_body = await request.body()
+        pub_key = (
+            telnyx_public_key
+            if telnyx_public_key is not None
+            else os.environ.get("TELNYX_PUBLIC_KEY", "")
+        ).strip()
+        if not pub_key:
+            raise HTTPException(status_code=503, detail="TELNYX_PUBLIC_KEY is not configured")
+        if not verify_telnyx_signature(
+            raw_body=raw_body,
+            signature_b64=request.headers.get("telnyx-signature-ed25519"),
+            timestamp_str=request.headers.get("telnyx-timestamp"),
+            public_key_b64=pub_key,
+        ):
+            raise HTTPException(status_code=403, detail="Invalid Telnyx webhook signature")
+
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+        data = body.get("data") or {}
+        event_id = str(data.get("id") or "").strip() or None
+        event_type = str(data.get("event_type") or "").strip()
+        payload = data.get("payload") or {}
+        call_control_id = str(payload.get("call_control_id") or "").strip() or None
+
+        if not event_type:
+            return {"status": "ignored"}
+
+        if not store.claim_telnyx_webhook_event(
+            event_id=event_id,
+            call_control_id=call_control_id,
+            event_type=event_type,
+        ):
+            return {"status": "duplicate_ignored"}
+
+        meta = decode_client_state(payload.get("client_state"))
+        awb = str(meta.get("awb") or "").strip() or None
+        cid = str(meta.get("cid") or "").strip() or None
+        lang = str(meta.get("lang") or "en").strip() or "en"
+
+        if event_type == "call.answered" and call_control_id and voice_client is not None:
+            try:
+                voice_client.speak_reminder(call_control_id=call_control_id, language=lang)
+            except TelnyxVoiceError:
+                if awb:
+                    store.add_shipment_event(awb, "voice_speak_failed", {"language": lang}, conversation_id=cid)
+                return {"status": "speak_failed"}
+            if awb:
+                store.add_shipment_event(awb, "voice_call_answered", {"language": lang}, conversation_id=cid)
+        elif event_type == "call.speak.ended" and call_control_id and voice_client is not None:
+            try:
+                voice_client.hangup(call_control_id=call_control_id)
+            except TelnyxVoiceError:
+                pass
+            if awb:
+                store.add_shipment_event(awb, "voice_call_completed", {"language": lang}, conversation_id=cid)
+        elif event_type == "call.hangup" and awb:
+            store.add_shipment_event(awb, "voice_call_ended", {"language": lang}, conversation_id=cid)
+
+        return {"status": "ok"}
+
     return app
 
 
@@ -455,8 +554,9 @@ def create_default_app() -> FastAPI:
     store = create_agent_store(db_path=db_path, database_url=database_url)
     llm = GeminiExtractor()
     engine = ConversationEngine(tms_client=tms_client, store=store, llm=llm)
-    app = create_app(engine=engine, store=store)
-    outreach_worker = OutreachWorker(tms_client=tms_client, store=store)
+    voice_client = TelnyxVoiceClient()
+    app = create_app(engine=engine, store=store, voice_client=voice_client)
+    outreach_worker = OutreachWorker(tms_client=tms_client, store=store, voice_client=voice_client)
 
     @app.on_event("startup")
     def _startup() -> None:
@@ -466,6 +566,7 @@ def create_default_app() -> FastAPI:
     @app.on_event("shutdown")
     def _shutdown() -> None:
         outreach_worker.stop()
+        voice_client.close()
         llm.close()
         tms_client.close()
         store.close()

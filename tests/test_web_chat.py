@@ -454,8 +454,9 @@ class WebChatTests(unittest.TestCase):
                 if sql.strip().upper().startswith("SET LOCAL LOCK_TIMEOUT"):
                     return
                 if "ADD COLUMN IF NOT EXISTS" in sql:
+                    tbl = sql.split("ALTER TABLE ", 1)[1].split()[0]
                     col = sql.split("ADD COLUMN IF NOT EXISTS ", 1)[1].split()[0]
-                    existing = {r[1] for r in self._conn_obj._c.execute("PRAGMA table_info(conversations)").fetchall()}
+                    existing = {r[1] for r in self._conn_obj._c.execute(f"PRAGMA table_info({tbl})").fetchall()}
                     if col in existing:
                         return
                     sql = sql.replace("ADD COLUMN IF NOT EXISTS ", "ADD COLUMN ")

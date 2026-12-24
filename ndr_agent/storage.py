@@ -60,6 +60,7 @@ class OutreachJobRecord:
     initial_sent_at: str
     reminder_sent_at: str | None
     ops_flagged_at: str | None
+    voice_called_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -194,7 +195,15 @@ CREATE TABLE IF NOT EXISTS outreach_jobs (
     initial_sent_at  TEXT NOT NULL,
     reminder_sent_at TEXT,
     ops_flagged_at   TEXT,
+    voice_called_at  TEXT,
     PRIMARY KEY (awb, attempt_no)
+);
+
+CREATE TABLE IF NOT EXISTS telnyx_webhook_events (
+    dedup_key       TEXT PRIMARY KEY,
+    event_type      TEXT NOT NULL,
+    call_control_id TEXT,
+    created_at      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -272,7 +281,15 @@ CREATE TABLE IF NOT EXISTS outreach_jobs (
     initial_sent_at  TEXT NOT NULL,
     reminder_sent_at TEXT,
     ops_flagged_at   TEXT,
+    voice_called_at  TEXT,
     PRIMARY KEY (awb, attempt_no)
+);
+
+CREATE TABLE IF NOT EXISTS telnyx_webhook_events (
+    dedup_key       TEXT PRIMARY KEY,
+    event_type      TEXT NOT NULL,
+    call_control_id TEXT,
+    created_at      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -337,6 +354,7 @@ def _row_to_conv(row: Any) -> ConversationRecord:
 
 
 def _row_to_outreach(row: Any) -> OutreachJobRecord:
+    keys = row.keys() if hasattr(row, "keys") else ()
     return OutreachJobRecord(
         awb=row["awb"],
         attempt_no=int(row["attempt_no"]),
@@ -346,6 +364,7 @@ def _row_to_outreach(row: Any) -> OutreachJobRecord:
         initial_sent_at=row["initial_sent_at"],
         reminder_sent_at=row["reminder_sent_at"],
         ops_flagged_at=row["ops_flagged_at"],
+        voice_called_at=row["voice_called_at"] if "voice_called_at" in keys else None,
     )
 
 
@@ -546,6 +565,9 @@ class SQLiteAgentStore:
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token)"
             )
+            job_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(outreach_jobs)").fetchall()}
+            if "voice_called_at" not in job_cols:
+                self._conn.execute("ALTER TABLE outreach_jobs ADD COLUMN voice_called_at TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -1045,6 +1067,79 @@ class SQLiteAgentStore:
 
         self._run_immediate(_tx)
 
+    def claim_voice_call(
+        self,
+        *,
+        awb: str,
+        attempt_no: int,
+        conversation_id: str,
+        phone_hash: str,
+        now_iso: str,
+    ) -> bool:
+        """Atomically claim one voice call per (awb, attempt_no); returns False if already called."""
+
+        def _tx() -> bool:
+            row = self._conn.execute(
+                "SELECT voice_called_at FROM outreach_jobs WHERE awb = ? AND attempt_no = ?",
+                (awb, int(attempt_no)),
+            ).fetchone()
+            if row is not None:
+                if row["voice_called_at"] is not None:
+                    return False
+                self._conn.execute(
+                    "UPDATE outreach_jobs SET voice_called_at = ? WHERE awb = ? AND attempt_no = ?",
+                    (now_iso, awb, int(attempt_no)),
+                )
+                return True
+            self._conn.execute(
+                """
+                INSERT INTO outreach_jobs (
+                    awb, attempt_no, conversation_id, phone_hash, status,
+                    initial_sent_at, reminder_sent_at, ops_flagged_at, voice_called_at
+                ) VALUES (?, ?, ?, ?, 'REMINDED', ?, ?, NULL, ?)
+                """,
+                (awb, int(attempt_no), conversation_id, phone_hash, now_iso, now_iso, now_iso),
+            )
+            return True
+
+        return self._run_immediate(_tx)
+
+    def claim_telnyx_webhook_event(
+        self,
+        *,
+        event_id: str | None,
+        call_control_id: str | None,
+        event_type: str,
+    ) -> bool:
+        """Claim a Telnyx webhook event atomically; returns False if duplicate."""
+        keys: list[str] = []
+        if event_id and event_id.strip():
+            keys.append(f"id:{event_id.strip()}")
+        if call_control_id and call_control_id.strip():
+            keys.append(f"cc:{call_control_id.strip()}:{event_type.strip()}")
+        if not keys:
+            return True
+
+        def _tx() -> bool:
+            now = _utc_now_iso()
+            for k in keys:
+                if (
+                    self._conn.execute(
+                        "SELECT 1 FROM telnyx_webhook_events WHERE dedup_key = ?",
+                        (k,),
+                    ).fetchone()
+                    is not None
+                ):
+                    return False
+            for k in keys:
+                self._conn.execute(
+                    "INSERT INTO telnyx_webhook_events (dedup_key, event_type, call_control_id, created_at) VALUES (?, ?, ?, ?)",
+                    (k, event_type, call_control_id, now),
+                )
+            return True
+
+        return self._run_immediate(_tx)
+
     def list_conversations(
         self,
         *,
@@ -1160,6 +1255,7 @@ class PostgresAgentStore:
                 cur.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_chat_token ON conversations(chat_token)"
                 )
+                cur.execute("ALTER TABLE outreach_jobs ADD COLUMN IF NOT EXISTS voice_called_at TEXT")
                 self._conn.commit()
             except Exception as exc:
                 self._conn.rollback()
@@ -1693,6 +1789,72 @@ class PostgresAgentStore:
             cur.execute("SELECT * FROM shipment_events ORDER BY id ASC")
             events = [_row_to_event(r) for r in cur.fetchall()]
             return _compute_ops_metrics(convs, events)
+
+        return self._run_tx(_tx)
+
+    def claim_voice_call(
+        self,
+        *,
+        awb: str,
+        attempt_no: int,
+        conversation_id: str,
+        phone_hash: str,
+        now_iso: str,
+    ) -> bool:
+        def _tx(cur) -> bool:
+            cur.execute(
+                "SELECT voice_called_at FROM outreach_jobs WHERE awb = %s AND attempt_no = %s FOR UPDATE",
+                (awb, int(attempt_no)),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                if row["voice_called_at"] is not None:
+                    return False
+                cur.execute(
+                    "UPDATE outreach_jobs SET voice_called_at = %s WHERE awb = %s AND attempt_no = %s",
+                    (now_iso, awb, int(attempt_no)),
+                )
+                return True
+            cur.execute(
+                """
+                INSERT INTO outreach_jobs (
+                    awb, attempt_no, conversation_id, phone_hash, status,
+                    initial_sent_at, reminder_sent_at, ops_flagged_at, voice_called_at
+                ) VALUES (%s, %s, %s, %s, 'REMINDED', %s, %s, NULL, %s)
+                """,
+                (awb, int(attempt_no), conversation_id, phone_hash, now_iso, now_iso, now_iso),
+            )
+            return True
+
+        return self._run_tx(_tx)
+
+    def claim_telnyx_webhook_event(
+        self,
+        *,
+        event_id: str | None,
+        call_control_id: str | None,
+        event_type: str,
+    ) -> bool:
+        keys: list[str] = []
+        if event_id and event_id.strip():
+            keys.append(f"id:{event_id.strip()}")
+        if call_control_id and call_control_id.strip():
+            keys.append(f"cc:{call_control_id.strip()}:{event_type.strip()}")
+        if not keys:
+            return True
+
+        def _tx(cur) -> bool:
+            now = _utc_now_iso()
+            for k in keys:
+                cur.execute("SELECT 1 FROM telnyx_webhook_events WHERE dedup_key = %s", (k,))
+                if cur.fetchone() is not None:
+                    return False
+            for k in keys:
+                cur.execute(
+                    "INSERT INTO telnyx_webhook_events (dedup_key, event_type, call_control_id, created_at) VALUES (%s, %s, %s, %s)",
+                    (k, event_type, call_control_id, now),
+                )
+            return True
 
         return self._run_tx(_tx)
 
