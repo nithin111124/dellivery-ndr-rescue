@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import logging
 import os
 import threading
 import time
@@ -32,9 +33,11 @@ from .voice import (
     TelnyxVoiceError,
     decode_client_state,
     is_voice_enabled,
-    verify_telnyx_signature,
+    verify_telnyx_signature_with_reason,
 )
 from .web_chat import render_web_chat_html
+
+logger = logging.getLogger("ndr_agent.app")
 
 
 def is_eval_hooks_enabled() -> bool:
@@ -129,7 +132,7 @@ def create_app(
         with auth_lock:
             failed_attempts.pop(ip, None)
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
@@ -478,13 +481,16 @@ def create_app(
             else os.environ.get("TELNYX_PUBLIC_KEY", "")
         ).strip()
         if not pub_key:
+            logger.warning("Telnyx webhook rejected: reason=missing_public_key decoded_key_len=None")
             raise HTTPException(status_code=503, detail="TELNYX_PUBLIC_KEY is not configured")
-        if not verify_telnyx_signature(
+        ok, reason, decoded_len = verify_telnyx_signature_with_reason(
             raw_body=raw_body,
             signature_b64=request.headers.get("telnyx-signature-ed25519"),
             timestamp_str=request.headers.get("telnyx-timestamp"),
             public_key_b64=pub_key,
-        ):
+        )
+        if not ok:
+            logger.warning("Telnyx webhook rejected: reason=%s decoded_key_len=%s", reason, decoded_len)
             raise HTTPException(status_code=403, detail="Invalid Telnyx webhook signature")
 
         try:

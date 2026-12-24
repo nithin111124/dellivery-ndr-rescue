@@ -370,3 +370,54 @@ class VoiceReminderTests(unittest.TestCase):
             self.assertFalse(upgraded.claim_telnyx_webhook_event(event_id="e1", call_control_id="cc1", event_type="call.answered"))
         finally:
             upgraded.close()
+
+    def test_health_head_and_webhook_rejection_logging_without_secrets(self) -> None:
+        priv = Ed25519PrivateKey.generate()
+        pub_b64 = base64.b64encode(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+        engine = ConversationEngine(
+            tms_client=self.tms_client,
+            store=self.store,
+            llm=_DummyLLM(),
+            now_fn=lambda: self.clock[0],
+        )
+        app = create_app(
+            engine=engine,
+            store=self.store,
+            ops_password="ops-pw",
+            telnyx_public_key=pub_b64,
+        )
+        payload = json.dumps({"data": {"id": "e1", "event_type": "call.answered", "payload": {}}}).encode("utf-8")
+
+        with TestClient(app) as client:
+            self.assertEqual(client.get("/health").status_code, 200)
+            self.assertEqual(client.head("/health").status_code, 200)
+
+            with self.assertLogs("ndr_agent.app", level="WARNING") as cm:
+                self.assertEqual(client.post("/telnyx/webhook", content=payload).status_code, 403)
+                stale_hdrs = _sign_webhook(priv, payload, ts=int(time.time()) - 600)
+                self.assertEqual(client.post("/telnyx/webhook", content=payload, headers=stale_hdrs).status_code, 403)
+                bad_sig_hdrs = _sign_webhook(priv, b"other-body")
+                self.assertEqual(client.post("/telnyx/webhook", content=payload, headers=bad_sig_hdrs).status_code, 403)
+
+            joined = "\n".join(cm.output)
+            self.assertIn("reason=missing header", joined)
+            self.assertIn("reason=stale timestamp", joined)
+            self.assertIn("reason=signature mismatch", joined)
+            self.assertIn("decoded_key_len=32", joined)
+            self.assertNotIn(pub_b64, joined)
+
+        # Bad key format logs reason=bad key format and never leaks the key
+        bad_key = "not-valid-base64!!!"
+        app_bad = create_app(
+            engine=engine,
+            store=self.store,
+            ops_password="ops-pw",
+            telnyx_public_key=bad_key,
+        )
+        with TestClient(app_bad) as client_bad:
+            with self.assertLogs("ndr_agent.app", level="WARNING") as cm2:
+                hdrs = _sign_webhook(priv, payload)
+                self.assertEqual(client_bad.post("/telnyx/webhook", content=payload, headers=hdrs).status_code, 403)
+            joined2 = "\n".join(cm2.output)
+            self.assertIn("reason=bad key format", joined2)
+            self.assertNotIn(bad_key, joined2)

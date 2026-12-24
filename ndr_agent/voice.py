@@ -83,6 +83,49 @@ def decode_client_state(raw_state: str | None) -> dict[str, Any]:
         return {}
 
 
+def verify_telnyx_signature_with_reason(
+    *,
+    raw_body: bytes,
+    signature_b64: str | None,
+    timestamp_str: str | None,
+    public_key_b64: str | None,
+    now_ts: float | None = None,
+    max_skew_seconds: int = 300,
+) -> tuple[bool, str, int | None]:
+    """Verify Telnyx Ed25519 signature, returning (ok, reason, decoded_key_len)."""
+    if not signature_b64 or not timestamp_str or not public_key_b64:
+        return False, "missing header", None
+    try:
+        ts = int(timestamp_str.strip())
+    except ValueError:
+        return False, "stale timestamp", None
+    now = now_ts if now_ts is not None else time.time()
+    if abs(now - ts) > max_skew_seconds:
+        return False, "stale timestamp", None
+
+    decoded_len: int | None = None
+    try:
+        pub_bytes = base64.b64decode(public_key_b64.strip(), validate=True)
+        decoded_len = len(pub_bytes)
+        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
+    except Exception:
+        return False, "bad key format", decoded_len
+
+    try:
+        sig_bytes = base64.b64decode(signature_b64.strip(), validate=True)
+    except Exception:
+        return False, "signature mismatch", decoded_len
+
+    try:
+        signed_payload = f"{ts}|".encode("utf-8") + raw_body
+        pub.verify(sig_bytes, signed_payload)
+        return True, "ok", decoded_len
+    except InvalidSignature:
+        return False, "signature mismatch", decoded_len
+    except Exception:
+        return False, "signature mismatch", decoded_len
+
+
 def verify_telnyx_signature(
     *,
     raw_body: bytes,
@@ -93,24 +136,15 @@ def verify_telnyx_signature(
     max_skew_seconds: int = 300,
 ) -> bool:
     """Verify Telnyx Ed25519 webhook signature and timestamp replay window."""
-    if not signature_b64 or not timestamp_str or not public_key_b64:
-        return False
-    try:
-        ts = int(timestamp_str.strip())
-    except ValueError:
-        return False
-    now = now_ts if now_ts is not None else time.time()
-    if abs(now - ts) > max_skew_seconds:
-        return False
-    try:
-        pub_bytes = base64.b64decode(public_key_b64.strip(), validate=True)
-        sig_bytes = base64.b64decode(signature_b64.strip(), validate=True)
-        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
-        signed_payload = f"{ts}|".encode("utf-8") + raw_body
-        pub.verify(sig_bytes, signed_payload)
-        return True
-    except (InvalidSignature, ValueError, Exception):
-        return False
+    ok, _, _ = verify_telnyx_signature_with_reason(
+        raw_body=raw_body,
+        signature_b64=signature_b64,
+        timestamp_str=timestamp_str,
+        public_key_b64=public_key_b64,
+        now_ts=now_ts,
+        max_skew_seconds=max_skew_seconds,
+    )
+    return ok
 
 
 class TelnyxVoiceError(RuntimeError):
