@@ -56,7 +56,7 @@ uvicorn ndr_agent.app:create_default_app --factory --host 0.0.0.0 --port 8000
 - Ops Dashboard: `GET /ops` (sign in with `OPS_PASSWORD`)
 
 ### Run offline unit tests
-All **53** unit tests run offline against a local fake TMS (`tests/fake_tms.py`) and fake LLMs—never touching the live sandbox:
+All **53** unit tests run offline against a local fake TMS (`tests/fake_tms.py`) and fake LLMs—never touching the live sandbox (**1** of the 53 tests is skipped cleanly when `sample_conversations.jsonl` isn't present):
 ```bash
 python -m unittest discover -s tests -v
 ```
@@ -113,7 +113,7 @@ Configure these in `.env` locally or in Render's Environment tab (never commit v
 
 ## 7. Eval Results & Limits
 
-- **Offline unit suite:** **53/53** tests pass (`python -m unittest discover -s tests -v`), covering TMS rate limiting, retries, lost-response idempotency, all 5 flows, 4 languages, `LLM_FALLBACK_MODEL`, outreach cursor/reminders, web chat, and the ops dashboard.
+- **Offline unit suite:** **53/53** tests pass (`python -m unittest discover -s tests -v`; **1** of the 53 tests is skipped when `sample_conversations.jsonl` isn't present), covering TMS rate limiting, retries, lost-response idempotency, all 5 flows, 4 languages, `LLM_FALLBACK_MODEL`, outreach cursor/reminders, web chat, and the ops dashboard.
 - **Live Render + Sandbox verification:** Verified live on `https://dellivery-ndr-rescue-7qv7.onrender.com` across English, Hindi (Devanagari), Tamil, and `ADDRESS_ISSUE` (invalid pincode rejection followed by valid pincode + address update + re-attempt booking).
 - **Eval script limits:** `scripts/eval_en.py`, `scripts/eval_all.py`, and `scripts/eval_custom_25.py` test against `sample_conversations.jsonl` and 25 custom English cases. A **277/279** run on `sample_conversations.jsonl` passed **before later changes** (automated outreach, web chat, ops dashboard, slot/date localization, and `LLM_FALLBACK_MODEL`). Because `sample_conversations.jsonl` was used during development to uncover and fix edge cases, accuracy on those samples is not an unbiased held-out benchmark; real accuracy must be measured on unseen pilot traffic.
 
