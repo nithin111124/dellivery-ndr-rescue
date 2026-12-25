@@ -211,6 +211,75 @@ def _unambiguous_fallback_extract(text: str) -> ExtractionResult | None:
     return None
 
 
+_NEGATED_CANCEL_RE = re.compile(
+    r"(?i)"
+    r"\b(?:don'?t|do\s+not|not|never|mat|nahi|nahin|na)\s+(?:want\s+to\s+)?(?:cancel|return|rto)\b"
+    r"|\b(?:cancel|return|rto)\s+(?:mat|nahi|nahin|na)\b"
+    r"|(?:रद्द|कैंसल|वापस)\s*(?:मत|नहीं|न)\s*(?:करें|करना|करो|कीजिए)?"
+    r"|(?:मत|नहीं|न)\s*(?:रद्द|कैंसल|वापस)"
+    r"|(?:ரத்து|திருப்பி)\s*(?:செய்ய\s*)?(?:வேண்டாம்|கூடாது)"
+)
+
+_POST_RESOLVED_CANCEL_RE = re.compile(
+    r"(?i)"
+    r"\b(?:cancel|return|rto|don'?t\s+want|do\s+not\s+want|not\s+needed|no\s+longer\s+need|nahi\s+chahiye|mat\s+bhejo|wapas)\b"
+    r"|रद्द|कैंसल|वापस|नहीं\s*चाहिए|मत\s*भेजो"
+    r"|ரத்து|வேண்டாம்|திருப்பி"
+)
+
+_POST_RESOLVED_CHANGE_RE = re.compile(
+    r"(?i)"
+    r"\b(?:change|reschedule|postpone|shift|modify|update|edit|delay|defer|prepone|another|different|new)\b.*\b(?:date|day|time|slot|delivery|address|location|pincode|pin|booking|schedule)\b"
+    r"|\b(?:date|day|time|slot|delivery|address|location|pincode|pin|booking|schedule)\b.*\b(?:change|badal|badalna|badlo|alag|aage|badhao|shift|reschedule|postpone)\b"
+    r"|\b(?:change|reschedule|postpone|shift)\s+(?:it|this|to|for)\b"
+    r"|\b(?:badal|badalna|badlo|aage\s+badhao|alag\s+din|alag\s+time|naya\s+address|naya\s+pata|pata\s+badal)\b"
+    r"|\b(?:make\s+it|move\s+it\s+to|shift\s+to|deliver\s+(?:on|at|to)|send\s+to)\b"
+    r"|\b(?:address|pata)\b"
+    r"|बदल|बदलना|बदलो|आगे\s*बढ़ा|टाल|दूसरा\s*(?:दिन|समय|स्लॉट|तारीख)|नया\s*(?:पता|समय|दिन)|पता|तारीख"
+    r"|மாற்ற|மாற்று|மாத்த|தள்ளி|வேறு\s*(?:நாள்|நேரம்|முகவரி)|புதிய\s*(?:முகவரி|நேரம்)|முகவரி|தேதி"
+)
+
+_POST_RESOLVED_UNAVAILABLE_RE = re.compile(
+    r"(?i)"
+    r"\b(?:won'?t|will\s+not|would\s+not|can'?t|cannot|unable\s+to|not)\s+(?:be\s+)?(?:there|here|available|at\s+home|home|in\s+town|around|able\s+to\s+(?:take|receive|collect|accept))\b"
+    r"|\b(?:unavailable|out\s+of\s+(?:town|station|city)|away|travelling|traveling)\b"
+    r"|\b(?:not\s+(?:today|tomorrow)|kal\s+nahi|aaj\s+nahi)\b"
+    r"|\b(?:ghar\s+(?:par|pe)\s+nahi|nahi\s+(?:rahunga|rahungi|rahenge|hounga|houngi|hunga|hungi|mil\s+paunga|le\s+paunga|aa\s+paunga)|available\s+nahi|bahar\s+(?:hoon|hu|ja\s+raha|ja\s+rahi|gaya|gayi))\b"
+    r"|घर\s*(?:पर|पे)\s*नहीं|नहीं\s*(?:रहूंगा|रहूंगी|रहूँगा|रहूँगी|हूंगा|हूंगी|हूँगा|हूँगी|मिल\s*पाऊंगा|ले\s*पाऊंगा|आ\s*पाऊंगा)|उपलब्ध\s*नहीं|बाहर\s*(?:हूं|हूँ|जा\s*रहा|जा\s*रही|गया|गई)|कल\s*नहीं|आज\s*नहीं"
+    r"|(?:வீட்டில்|ஊரில்|அங்கே)\s*இல்லை|இருக்க\s*மாட்டேன்|கிடைக்க\s*மாட்டேன்|வாங்க\s*முடியாது|வெளியே\s*(?:செல்கிறேன்|போகிறேன்|இருக்கிறேன்)|நாளை\s*(?:இல்லை|முடியாது)"
+)
+
+_PLAIN_ACK_OR_GREETING_RE = re.compile(
+    r"(?i)^\s*(?:"
+    r"hi+|hello+|hey+|hlo|namaste|namaskar|vanakkam"
+    r"|thanks?(?:\s+you)?|thank\s+you(?:\s+so\s+much)?|thx|ty|dhanyawad|shukriya|nandri"
+    r"|ok(?:ay)?|k|sure|yes|yeah|yep|yup|fine|good|great|cool|alright|done"
+    r"|haan+|ha+|ji|theek\s+hai|thik\s+hai|sari|aama|aam"
+    r"|हाँ|जी|ठीक\s+है|धन्यवाद|शुक्रिया|नमस्ते"
+    r"|சரி|ஆமா|நன்றி|வணக்கம்|ஓகே"
+    r")(?:\s+(?:thanks?|thank\s+you|ji|ok(?:ay)?|dhanyawad|shukriya|nandri))?[\s!.,🙏👍👌😊]*$"
+)
+
+
+def _is_post_resolved_change_request(text: str) -> bool:
+    """Detect cancel, date/time/address change, or unavailability after a booking is confirmed."""
+    if not text or not text.strip():
+        return False
+    cleaned = _NEGATED_CANCEL_RE.sub(" ", text)
+    if _POST_RESOLVED_CANCEL_RE.search(cleaned):
+        return True
+    if _POST_RESOLVED_CHANGE_RE.search(text):
+        return True
+    if _POST_RESOLVED_UNAVAILABLE_RE.search(text):
+        return True
+    if looks_like_address(text):
+        return True
+    fb = _unambiguous_fallback_extract(cleaned)
+    if fb is not None and fb.intent in ("provide_slot", "change_address", "choose_prepaid", "refuse_rto"):
+        return True
+    return False
+
+
 class MessageTooLongError(ValueError):
     """Raised when a customer message exceeds MAX_MESSAGE_LENGTH."""
 
@@ -756,9 +825,74 @@ class ConversationEngine:
             if conv.human_takeover:
                 return {"messages": []}
 
+            if conv.state == STATE_OPTED_OUT:
+                return {"messages": [{"text": render_template(lang, "already_opted_out")}]}
+
+            # Pre-LLM opt-out check (always wins over resolved/abuse/anything else; negated "don't stop" never opts out)
+            if not _NEGATED_STOP_RE.search(text or "") and _OPT_OUT_RE.search(text or ""):
+                if api_key is not None:
+                    self._tms.opt_out(conv.awb, attempt_no=conv.attempt_no, api_key=api_key)
+                self._store.mark_phone_opted_out(conv.phone_hash, awb=conv.awb, reason="STOP")
+                self._store.update_conversation(conversation_id, state=STATE_OPTED_OUT)
+                self._store.add_shipment_event(
+                    conv.awb,
+                    "opted_out",
+                    {"attempt_no": conv.attempt_no},
+                    conversation_id=conversation_id,
+                )
+                reply = render_template(lang, "opted_out")
+                self._store.add_message(conversation_id, "assistant", reply)
+                return {"messages": [{"text": reply}]}
+
             # Resolved states: never create a duplicate write
             if conv.state == STATE_CONFIRMED:
-                if conv.pending_action == ACTION_PREPAID:
+                is_change_req = _is_post_resolved_change_request(text)
+                if not is_change_req and not _PLAIN_ACK_OR_GREETING_RE.match(text.strip()) and not _NEGATED_CANCEL_RE.search(text):
+                    try:
+                        extracted = self._llm.extract(
+                            masked_text,
+                            state=conv.state,
+                            proposed_date=conv.proposed_date,
+                            proposed_slot=conv.proposed_slot,
+                        )
+                        if (
+                            extracted.total_tokens > 0
+                            or extracted.prompt_tokens > 0
+                            or extracted.completion_tokens > 0
+                            or extracted.model_used
+                        ):
+                            self._store.add_shipment_event(
+                                conv.awb,
+                                "llm_usage",
+                                {
+                                    "model": extracted.model_used or "",
+                                    "prompt_tokens": extracted.prompt_tokens,
+                                    "completion_tokens": extracted.completion_tokens,
+                                    "total_tokens": extracted.total_tokens,
+                                },
+                                conversation_id=conversation_id,
+                            )
+                        if extracted.intent in (
+                            "provide_slot",
+                            "change_address",
+                            "choose_prepaid",
+                            "refuse_rto",
+                            "confirm_no",
+                        ):
+                            is_change_req = True
+                    except (LLMRateLimitError, LLMExtractionError):
+                        pass
+
+                if is_change_req:
+                    self._store.update_conversation(conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+                    self._store.add_shipment_event(
+                        conv.awb,
+                        "flagged_for_ops",
+                        {"reason": "post_resolved_change_request", "previous_action": conv.pending_action},
+                        conversation_id=conversation_id,
+                    )
+                    reply = render_template(lang, "post_resolved_ops_review")
+                elif conv.pending_action == ACTION_PREPAID:
                     reply = render_template(lang, "already_prepaid")
                 elif conv.pending_action == ACTION_RTO:
                     reply = render_template(lang, "already_rto")
@@ -772,30 +906,11 @@ class ConversationEngine:
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            if conv.state == STATE_OPTED_OUT:
-                return {"messages": [{"text": render_template(lang, "already_opted_out")}]}
-
             if conv.state == STATE_CLOSED_POLITELY:
                 return {"messages": [{"text": render_template(lang, "already_closed")}]}
 
             if conv.state == STATE_NEEDS_OPS:
                 reply = render_template(lang, "already_ops")
-                self._store.add_message(conversation_id, "assistant", reply)
-                return {"messages": [{"text": reply}]}
-
-            # Pre-LLM opt-out check (always wins over abuse or anything else; negated "don't stop" never opts out)
-            if not _NEGATED_STOP_RE.search(text or "") and _OPT_OUT_RE.search(text or ""):
-                assert api_key is not None
-                self._tms.opt_out(conv.awb, attempt_no=conv.attempt_no, api_key=api_key)
-                self._store.mark_phone_opted_out(conv.phone_hash, awb=conv.awb, reason="STOP")
-                self._store.update_conversation(conversation_id, state=STATE_OPTED_OUT)
-                self._store.add_shipment_event(
-                    conv.awb,
-                    "opted_out",
-                    {"attempt_no": conv.attempt_no},
-                    conversation_id=conversation_id,
-                )
-                reply = render_template(lang, "opted_out")
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
