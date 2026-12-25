@@ -162,14 +162,22 @@ class PIILeakProtectionTests(unittest.TestCase):
         # 2. Structured addresses in all 4 languages MUST be blocked from the LLM
         structured_addresses = [
             "12 MG Road Indiranagar",
+            "12/4 Anna Salai",
+            "14/2 Gandhi Marg",
+            "7/3 Subhash Gali",
+            "9/1 Main Street",
             "Lakshmi Nivas, behind the temple",
             "Green Park colony",
+            "Sharma Traders, station ke saamne",
+            "Verma Sweets, bus stand ke paas",
             "Sector 14, Patel Nagar, 110001",
             "Gali no 4, Azad Nagar, 400001",
             "मकान 15, शांति कॉलोनी, मंदिर के पीछे",
             "18 गांधी नगर, सेक्टर 3",
+            "वर्मा मेडिकल, अस्पताल के सामने",
             "42 அண்ணா நகர், பின்கோடு 600001",
             "லட்சுமி நிவாஸ், 2வது தெரு",
+            "ஸ்ரீ முருகன் டெக்ஸ்டைல்ஸ், கோயில் அருகில்",
         ]
         for addr in structured_addresses:
             self.assertTrue(looks_like_address(addr), f"Missed address: {addr}")

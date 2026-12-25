@@ -35,11 +35,17 @@ _PREFIX_RE = re.compile(
 )
 
 _STRONG_LOCALITY_RE = re.compile(
-    r"(?i)\b(?:flat|house|plot|sector|lane|street|road|rd|apartments?|apt|tower|building|bldg|wing|floor|room|"
-    r"nagar|colony|nivas|niwas|vihar|enclave|marg|chowk|bazaar|bazar|cross|phase|block|society|residency|complex|"
-    r"heights|villa|chawl|gali|mohalla|gaon|village|pincode|pin\s*code|landmark)\b"
-    r"|पता|मकान|फ्लैट|गली|सेक्टर|पिन\s*कोड|पिनकोड|लैंडमार्क|कॉलोनी|नगर|निवास|विहार|मार्ग|चौक|भवन|मंजिल|गाँव|गांव|मोहल्ला"
-    r"|முகவரி|வீடு|தெரு|பின்\s*கோடு|பின்கோடு|அடையாளம்|காலனி|நகர்|நிவாஸ்|சாலை"
+    r"(?i)\b(?:flat|house|plot|sector|lane|street|road|rd|salai|theru|veedhi|sadak|sarak|apartments?|apt|tower|building|bldg|wing|floor|room|"
+    r"nagar|colony|nivas|niwas|vihar|enclave|marg|chowk|chowki|kendra|bazaar|bazar|cross|phase|block|society|residency|complex|"
+    r"heights|villa|chawl|gali|mohalla|gaon|village|bypass|pincode|pin\s*code|landmark)\b"
+    r"|पता|मकान|फ्लैट|गली|सड़क|रोड|सेक्टर|पिन\s*कोड|पिनकोड|लैंडमार्क|कॉलोनी|नगर|निवास|विहार|मार्ग|चौक|भवन|मंजिल|गाँव|गांव|मोहल्ला"
+    r"|முகவரி|வீடு|தெரு|வீதி|பின்\s*கோடு|பின்கோடு|அடையாளம்|காலனி|நகர்|நிவாஸ்|சாலை"
+)
+
+_BUSINESS_PLACE_RE = re.compile(
+    r"(?i)\b(?:traders|enterprises|stores?|mart|medicals?|pharmacy|electronics|textiles|jewellers|bakery|motors|agencies|agency|hardware|clinic|associates|sweets|emporium|showroom|studio)\b"
+    r"|ट्रेडर्स|स्टोर|मेडिकल|एजेंसी|फार्मेसी|बेकरी|ज्वैलर्स"
+    r"|டிரேடர்ஸ்|ஸ்டோர்|மெடிக்கல்|டெக்ஸ்டைல்ஸ்|எலக்ட்ரானிக்ஸ்"
 )
 
 _ADDRESS_HINT_RE = re.compile(
@@ -110,6 +116,8 @@ def looks_like_address(text: str) -> bool:
         return True
     parsed = parse_address_fields(norm)
     if parsed.pincode and (parsed.line1 or parsed.landmark):
+        return True
+    if parsed.landmark and _BUSINESS_PLACE_RE.search(norm):
         return True
     if parsed.line1 and parsed.landmark and (any(ch.isdigit() for ch in norm) or _STRONG_LOCALITY_RE.search(norm)):
         return True

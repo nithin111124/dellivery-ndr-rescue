@@ -134,3 +134,4 @@ Configure these in `.env` locally or in Render's Environment tab (never commit v
 - **Web chat instead of live WhatsApp:** Customer chats run on unguessable `/c/{chat_token}` web links rather than WhatsApp Business API.
 - **In-memory key for eval chats:** Eval-started chats keep `tms_api_key` in memory only, so a server restart clears that key (outreach-started chats use `TMS_API_KEY` from the environment).
 - **Gemini rate limits:** Free-tier Gemini keys can hit `429` limits; mitigated via `LLM_FALLBACK_MODEL` and deterministic code fallbacks for unambiguous replies.
+- **Rule-based address detection:** Pre-LLM address detection (`looks_like_address`) is rule-based (checking pincodes, house numbers, locality/street words, and business + landmark patterns) to avoid false positives on ordinary chat, so unusual unformatted addresses without those cues may not be caught before the LLM.

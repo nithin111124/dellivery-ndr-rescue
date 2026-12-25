@@ -54,4 +54,5 @@ About **18%** of COD shipments fail on the first attempt (NDR). The 40-person Gu
 ## 6. Assumptions
 - **Reminder timing (assumptions):** Wait **2 hours** *(assumption)* after initial outreach, send **one** reminder, wait another **2 hours** *(assumption)*, then hand off to the ops team.
 - **Web chat instead of real WhatsApp:** Pilot chats run via `/c/{chat_token}` web chat rather than live WhatsApp Business API.
+- **Rule-based address detection:** Pre-LLM address detection is rule-based (relying on structural cues such as house numbers, pincodes, locality/street terms, or business + landmark patterns) and can miss unusual unformatted addresses.
 - **Sandbox parity:** Sandbox TMS endpoints, limits, and `Idempotency-Key` behavior match the pilot TMS (except final `"delivered"` status, which the sandbox does not simulate).
