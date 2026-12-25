@@ -364,6 +364,7 @@ def create_app(
                 reason_code=reason_code or "",
                 language=language or "",
                 search=search or "",
+                open_drawer=bool(cid),
             )
         )
 

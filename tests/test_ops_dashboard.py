@@ -299,3 +299,68 @@ class OpsDashboardTests(unittest.TestCase):
             self.assertEqual(data["awb"], "AWB_LIVE_1")
             self.assertEqual(data["messages"][-1]["content"], "Hello <script>alert(1)</script>")
             self.assertTrue(any("IST" in ev["created_at_ist"] for ev in data["timeline"]))
+
+    def test_redesigned_ui_kpis_svg_charts_drawer_and_confirmed_switch(self) -> None:
+        class _NoCallLLM:
+            def extract(self, *args, **kwargs):
+                raise AssertionError("LLM must not be called")
+
+        engine = ConversationEngine(tms_client=self.tms_client, store=self.store, llm=_NoCallLLM())
+        self.tms_server.ndr_items = [
+            {
+                "ndr_id": "NDR_UI_1",
+                "awb": "AWB_UI_1",
+                "brand": "boAt",
+                "status": "open",
+                "attempt_no": 1,
+                "reason_code": "CUSTOMER_NOT_REACHABLE",
+                "customer": {"name": "Asha", "phone": "9876500009", "preferred_language": "en"},
+                "address": {"line1": "12 MG Road", "city": "Mumbai", "pincode": "400001"},
+            }
+        ]
+        cid = engine.start_conversation(awb="AWB_UI_1", tms_api_key="k-ui")["conversation_id"]
+        self.store.update_conversation(cid, needs_ops=True)
+
+        app = create_app(engine=engine, store=self.store, ops_password="secret-ops-pass")
+        with TestClient(app, base_url="https://testserver") as client:
+            client.post("/ops/login", data={"password": "secret-ops-pass"}, follow_redirects=False)
+            r = client.get("/ops")
+            self.assertEqual(r.status_code, 200)
+            html_body = r.text
+
+            # Short KPI labels + tags + N/A tooltips
+            for label in (
+                "Contacted",
+                "Resolved",
+                "Scheduled",
+                "Scheduled %",
+                "Rescued",
+                "Needs attention",
+                "Median time",
+                "AI cost",
+                "proxy",
+                "Estimate",
+                "N/A",
+            ):
+                self.assertIn(label, html_body)
+
+            # Inline SVG charts, no external chart libraries
+            self.assertIn("Outcomes", html_body)
+            self.assertIn("Failure reasons", html_body)
+            self.assertIn("Languages", html_body)
+            self.assertIn("<svg", html_body)
+            self.assertNotIn("chart.js", html_body.lower())
+
+            # Right drawer, close button, mobile full-width, timeline tab, confirmed switch
+            self.assertIn("ops-detail-panel", html_body)
+            self.assertIn("Close drawer", html_body)
+            self.assertIn("100vw", html_body)
+            self.assertIn("tab-btn-timeline", html_body)
+            self.assertIn('role="switch"', html_body)
+            self.assertIn("ops-takeover-switch", html_body)
+            self.assertNotIn('class="drawer open"', html_body)
+
+            # ?cid= opens the drawer
+            r_open = client.get(f"/ops?cid={cid}")
+            self.assertEqual(r_open.status_code, 200)
+            self.assertIn('class="drawer open"', r_open.text)
