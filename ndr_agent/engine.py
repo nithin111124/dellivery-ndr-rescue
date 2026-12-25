@@ -907,7 +907,18 @@ class ConversationEngine:
                 return {"messages": [{"text": reply}]}
 
             if conv.state == STATE_CLOSED_POLITELY:
-                return {"messages": [{"text": render_template(lang, "already_closed")}]}
+                if not conv.needs_ops:
+                    self._store.update_conversation(conversation_id, needs_ops=True)
+                    self._store.add_shipment_event(
+                        conv.awb,
+                        "flagged_for_ops",
+                        {"reason": "post_abuse_customer_message"},
+                        conversation_id=conversation_id,
+                    )
+                    reply = render_template(lang, "closed_politely_ops_review")
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
+                return {"messages": []}
 
             if conv.state == STATE_NEEDS_OPS:
                 reply = render_template(lang, "already_ops")
