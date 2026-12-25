@@ -2,7 +2,7 @@
 
 Automated, multilingual chat agent and ops dashboard that rescues failed Cash-on-Delivery (NDR) shipments before they return to origin (RTO).
 
-**Live URL:** https://dellivery-ndr-rescue-7qv7.onrender.com
+**Live URL:** https://dellivery-ndr-rescue-7qv7.onrender.com/ops
 
 ---
 
