@@ -34,14 +34,27 @@ _PREFIX_RE = re.compile(
     r")+"
 )
 
+_STRONG_LOCALITY_RE = re.compile(
+    r"(?i)\b(?:flat|house|plot|sector|lane|street|road|rd|apartments?|apt|tower|building|bldg|wing|floor|room|"
+    r"nagar|colony|nivas|niwas|vihar|enclave|marg|chowk|bazaar|bazar|cross|phase|block|society|residency|complex|"
+    r"heights|villa|chawl|gali|mohalla|gaon|village|pincode|pin\s*code|landmark)\b"
+    r"|पता|मकान|फ्लैट|गली|सेक्टर|पिन\s*कोड|पिनकोड|लैंडमार्क|कॉलोनी|नगर|निवास|विहार|मार्ग|चौक|भवन|मंजिल|गाँव|गांव|मोहल्ला"
+    r"|முகவரி|வீடு|தெரு|பின்\s*கோடு|பின்கோடு|அடையாளம்|காலனி|நகர்|நிவாஸ்|சாலை"
+)
+
 _ADDRESS_HINT_RE = re.compile(
     r"(?i)\b(?:flat|house|plot|sector|lane|street|road|rd|apartments?|apt|tower|building|bldg|wing|floor|room|"
     r"nagar|colony|nivas|niwas|vihar|enclave|marg|chowk|bazaar|bazar|cross|phase|block|society|residency|complex|"
     r"heights|villa|chawl|gali|mohalla|gaon|village|office|shop|dukaan|dukan|store|showroom|mall|hospital|school|"
-    r"temple|mandir|masjid|station|metro|gate|pillar|pincode|pin\s*code|landmark|near(?:by)?|behind|opp(?:osite)?|"
-    r"beside|in\s+front\s+of|ke\s+paas|ke\s+pas|ke\s+samne|ke\s+saamne|ke\s+peeche|ke\s+piche|ke\s+bagal)\b"
-    r"|पता|मकान|फ्लैट|गली|सेक्टर|पिन\s*कोड|पिनकोड|लैंडमार्क|कॉलोनी|नगर|निवास|विहार|मार्ग|चौक|दुकान|ऑफिस|दफ्तर|भवन|मंजिल|गाँव|गांव|मोहल्ला|के\s+पास|के\s+सामने|के\s+पीछे|के\s+बगल"
-    r"|முகவரி|வீடு|தெரு|பின்\s*கோடு|பின்கோடு|அடையாளம்|காலனி|நகர்|நிவாஸ்|சாலை|அலுவலகம்|கடை|அருகில்|அருகே|எதிரில்|பின்னால்|பக்கத்தில்"
+    r"temple|mandir|masjid|station|metro|gate|pillar|pincode|pin\s*code|landmark)\b"
+    r"|पता|मकान|फ्लैट|गली|सेक्टर|पिन\s*कोड|पिनकोड|लैंडमार्क|कॉलोनी|नगर|निवास|विहार|मार्ग|चौक|दुकान|ऑफिस|दफ्तर|भवन|मंजिल|गाँव|गांव|मोहल्ला"
+    r"|முகவரி|வீடு|தெரு|பின்\s*கோடு|பின்கோடு|அடையாளம்|காலனி|நகர்|நிவாஸ்|சாலை|அலுவலகம்|கடை"
+)
+
+_ADDRESS_CHANGE_INTENT_RE = re.compile(
+    r"(?i)\b(?:change|update|new|wrong|correct|deliver\s+to|drop\s+at|send\s+to)\b.*\b(?:address|location)\b"
+    r"|\b(?:address\s+(?:change|update|galat|wrong)|update\s+address|new\s+address|change\s+address)\b"
+    r"|पता\s*(?:बदल|गलत|नया|सही)|नया\s+पता|முகவரி\s*(?:மாற்ற|தவறு|புதிய)"
 )
 
 
@@ -80,18 +93,27 @@ def looks_like_pincode_correction(text: str) -> bool:
     return len(cleaned) <= 45 and not _LANDMARK_RE.search(cleaned)
 
 
+def requests_address_change(text: str) -> bool:
+    """True if the customer explicitly asks to update/change the delivery address."""
+    return bool(text and _ADDRESS_CHANGE_INTENT_RE.search(text))
+
+
 def looks_like_address(text: str) -> bool:
-    """True if text appears to contain an address in any script (never send to LLM)."""
+    """True if text has address structure (house no, pincode, or named locality/landmark); never match single generic words."""
     if not text or not text.strip():
         return False
     norm = normalize_digits(text.strip())
     words = re.findall(r"\S+", norm)
-    if _ADDRESS_HINT_RE.search(norm) and (any(ch.isdigit() for ch in norm) or "," in norm or len(words) >= 3):
-        return True
     if re.search(r"(?<!\d)\d{6}(?!\d)", norm) and len(words) >= 2:
         return True
+    if _STRONG_LOCALITY_RE.search(norm) and (any(ch.isdigit() for ch in norm) or "," in norm or len(words) >= 2):
+        return True
     parsed = parse_address_fields(norm)
-    return sum(1 for x in (parsed.line1, parsed.landmark, parsed.pincode) if x) >= 2
+    if parsed.pincode and (parsed.line1 or parsed.landmark):
+        return True
+    if parsed.line1 and parsed.landmark and (any(ch.isdigit() for ch in norm) or _STRONG_LOCALITY_RE.search(norm)):
+        return True
+    return False
 
 
 def parse_address_fields(text: str) -> ParsedAddress:

@@ -19,6 +19,7 @@ from .address_parser import (
     looks_like_address,
     looks_like_pincode_correction,
     parse_address_fields,
+    requests_address_change,
 )
 from .brand_config import BrandConfig, get_brand_config
 from .dates import format_display_date, resolve_relative_date_ist
@@ -860,7 +861,49 @@ class ConversationEngine:
 
             # Privacy first: if in AWAITING_ADDRESS OR message looks like an address in any script
             # (across ALL states, including AWAITING_CONFIRMATION), parse in code — NEVER send to LLM!
-            if conv.state == STATE_AWAITING_ADDRESS or looks_like_address(text):
+            pre_extracted: ExtractionResult | None = None
+            is_addr_like = conv.state != STATE_AWAITING_ADDRESS and looks_like_address(text)
+            if is_addr_like:
+                code_hit = _unambiguous_fallback_extract(text)
+                if code_hit is not None:
+                    pre_extracted = code_hit
+                elif not (
+                    requests_address_change(text)
+                    or conv.reason_code == "ADDRESS_ISSUE"
+                    or conv.pending_action == ACTION_UPDATE_ADDRESS
+                ):
+                    if (
+                        conv.state == STATE_AWAITING_CONFIRMATION
+                        and conv.pending_action == ACTION_REATTEMPT
+                        and conv.proposed_date
+                        and conv.proposed_slot
+                    ):
+                        reply = render_template(
+                            lang,
+                            "confirm_reattempt",
+                            date=format_display_date(conv.proposed_date, lang),
+                            slot=localize_slot(conv.proposed_slot, lang),
+                        )
+                    elif conv.state == STATE_AWAITING_REFUSAL_CHOICE:
+                        reply = render_template(
+                            lang,
+                            "ask_refusal_choice"
+                            if (ACTION_RTO in cfg.allowed_actions and ACTION_REATTEMPT in cfg.allowed_actions)
+                            else "ask_refusal_rto_only",
+                        )
+                    elif conv.state == STATE_AWAITING_COD_CHOICE:
+                        reply = render_template(
+                            lang,
+                            "ask_cod_choice"
+                            if (ACTION_PREPAID in cfg.allowed_actions and ACTION_REATTEMPT in cfg.allowed_actions)
+                            else "ask_cod_prepaid_only",
+                        )
+                    else:
+                        reply = render_template(lang, "ask_slot_both")
+                    self._store.add_message(conversation_id, "assistant", reply)
+                    return {"messages": [{"text": reply}]}
+
+            if conv.state == STATE_AWAITING_ADDRESS or (is_addr_like and pre_extracted is None):
                 assert api_key is not None
                 if ACTION_UPDATE_ADDRESS not in cfg.allowed_actions:
                     reply = self._flag_disallowed_action(conv, action=ACTION_UPDATE_ADDRESS)
@@ -977,68 +1020,71 @@ class ConversationEngine:
                 self._store.add_message(conversation_id, "assistant", reply)
                 return {"messages": [{"text": reply}]}
 
-            # Call LLM with masked text
-            try:
-                now_utc = self._now_fn() if self._now_fn else None
-                logger.info("Extracting intent/date/slot for conversation=%s lang=%s", conversation_id, lang)
-                extracted = self._llm.extract(
-                    masked_text,
-                    state=conv.state,
-                    proposed_date=conv.proposed_date,
-                    proposed_slot=conv.proposed_slot,
-                )
-                if (
-                    extracted.total_tokens > 0
-                    or extracted.prompt_tokens > 0
-                    or extracted.completion_tokens > 0
-                    or extracted.model_used
-                ):
-                    self._store.add_shipment_event(
-                        conv.awb,
-                        "llm_usage",
-                        {
-                            "model": extracted.model_used or "",
-                            "prompt_tokens": extracted.prompt_tokens,
-                            "completion_tokens": extracted.completion_tokens,
-                            "total_tokens": extracted.total_tokens,
-                        },
-                        conversation_id=conversation_id,
+            # Call LLM with masked text (unless already extracted in code)
+            now_utc = self._now_fn() if self._now_fn else None
+            if pre_extracted is not None:
+                extracted = pre_extracted
+            else:
+                try:
+                    logger.info("Extracting intent/date/slot for conversation=%s lang=%s", conversation_id, lang)
+                    extracted = self._llm.extract(
+                        masked_text,
+                        state=conv.state,
+                        proposed_date=conv.proposed_date,
+                        proposed_slot=conv.proposed_slot,
                     )
-            except (LLMRateLimitError, LLMExtractionError) as llm_exc:
-                fallback = _unambiguous_fallback_extract(text)
-                if fallback is not None:
-                    extracted = fallback
-                else:
-                    event_name = (
-                        "llm_rate_limit_error"
-                        if isinstance(llm_exc, LLMRateLimitError)
-                        else "llm_extraction_failed"
-                    )
-                    self._store.add_shipment_event(
-                        conv.awb,
-                        event_name,
-                        {"state": conv.state},
-                        conversation_id=conversation_id,
-                    )
-                    prior_failures = sum(
-                        1
-                        for e in self._store.get_shipment_timeline(conv.awb)
-                        if e.conversation_id == conversation_id
-                        and e.event_type in ("llm_rate_limit_error", "llm_extraction_failed")
-                    )
-                    if prior_failures >= 2:
-                        self._store.update_conversation(conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+                    if (
+                        extracted.total_tokens > 0
+                        or extracted.prompt_tokens > 0
+                        or extracted.completion_tokens > 0
+                        or extracted.model_used
+                    ):
                         self._store.add_shipment_event(
                             conv.awb,
-                            "flagged_for_ops",
-                            {"reason": "repeated_llm_failure"},
+                            "llm_usage",
+                            {
+                                "model": extracted.model_used or "",
+                                "prompt_tokens": extracted.prompt_tokens,
+                                "completion_tokens": extracted.completion_tokens,
+                                "total_tokens": extracted.total_tokens,
+                            },
                             conversation_id=conversation_id,
                         )
-                        reply = render_template(lang, "unknown_ops")
+                except (LLMRateLimitError, LLMExtractionError) as llm_exc:
+                    fallback = _unambiguous_fallback_extract(text)
+                    if fallback is not None:
+                        extracted = fallback
                     else:
-                        reply = render_template(lang, "llm_error")
-                    self._store.add_message(conversation_id, "assistant", reply)
-                    return {"messages": [{"text": reply}]}
+                        event_name = (
+                            "llm_rate_limit_error"
+                            if isinstance(llm_exc, LLMRateLimitError)
+                            else "llm_extraction_failed"
+                        )
+                        self._store.add_shipment_event(
+                            conv.awb,
+                            event_name,
+                            {"state": conv.state},
+                            conversation_id=conversation_id,
+                        )
+                        prior_failures = sum(
+                            1
+                            for e in self._store.get_shipment_timeline(conv.awb)
+                            if e.conversation_id == conversation_id
+                            and e.event_type in ("llm_rate_limit_error", "llm_extraction_failed")
+                        )
+                        if prior_failures >= 2:
+                            self._store.update_conversation(conversation_id, state=STATE_NEEDS_OPS, needs_ops=True)
+                            self._store.add_shipment_event(
+                                conv.awb,
+                                "flagged_for_ops",
+                                {"reason": "repeated_llm_failure"},
+                                conversation_id=conversation_id,
+                            )
+                            reply = render_template(lang, "unknown_ops")
+                        else:
+                            reply = render_template(lang, "llm_error")
+                        self._store.add_message(conversation_id, "assistant", reply)
+                        return {"messages": [{"text": reply}]}
 
             if (
                 extracted.slot is None

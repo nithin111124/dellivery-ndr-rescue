@@ -46,6 +46,7 @@ class OpsDashboardTests(unittest.TestCase):
             backoff_base=0.01,
             backoff_jitter=0.0,
             timeout=1.0,
+            wall_clock_fn=lambda: FIXED_NOW_UTC,
         )
         self.store = SQLiteAgentStore(self.db_path)
 
