@@ -132,6 +132,45 @@ def create_app(
         with auth_lock:
             failed_attempts.pop(ip, None)
 
+    @app.get("/", response_class=HTMLResponse)
+    def home_page() -> HTMLResponse:
+        return HTMLResponse(
+            content="""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dellivery NDR Rescue Agent</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 32px 16px; }
+    .card { max-width: 680px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 28px; box-shadow: 0 2px 10px rgba(15,23,42,0.05); }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { color: #334155; line-height: 1.55; }
+    .links { display: flex; gap: 12px; flex-wrap: wrap; margin: 18px 0; }
+    .btn { display: inline-block; padding: 9px 16px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 14px; background: #0f766e; color: #fff; }
+    .btn.sec { background: #e2e8f0; color: #0f172a; }
+    code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-size: 13px; }
+    ol { color: #334155; line-height: 1.65; padding-left: 20px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Dellivery NDR Rescue Agent</h1>
+    <p>Automated multilingual chat agent and ops dashboard that rescues failed Cash-on-Delivery (NDR) shipments in English, Hindi, Hinglish, and Tamil before they return to origin (RTO).</p>
+    <div class="links">
+      <a class="btn" href="/ops">Open Ops Dashboard (/ops)</a>
+      <a class="btn sec" href="/health">Health Check (/health)</a>
+    </div>
+    <h2>How to get a customer chat link</h2>
+    <ol>
+      <li><strong>Automatic outreach:</strong> When <code>AUTO_OUTREACH=true</code> is enabled, new open NDRs automatically receive a unique <code>/c/&lt;chat_token&gt;</code> link.</li>
+      <li><strong>Manual / eval start:</strong> With <code>EVAL_HOOKS_ENABLED=true</code>, call <code>POST /api/eval/conversations</code> with <code>{"awb": "...", "tms_api_key": "..."}</code>, then fetch the link via <code>GET /api/ops/shipments/{awb}/chat-link</code> (using <code>OPS_PASSWORD</code>) or open it from the <code>/ops</code> drawer.</li>
+    </ol>
+  </div>
+</body>
+</html>"""
+        )
+
     @app.api_route("/health", methods=["GET", "HEAD"])
     def health() -> dict[str, str]:
         return {"status": "ok"}

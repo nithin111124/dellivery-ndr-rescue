@@ -364,3 +364,10 @@ class OpsDashboardTests(unittest.TestCase):
             r_open = client.get(f"/ops?cid={cid}")
             self.assertEqual(r_open.status_code, 200)
             self.assertIn('class="drawer open"', r_open.text)
+
+            # Home page (GET /) shows app info, /ops and /health links, and chat-link instructions
+            r_home = client.get("/")
+            self.assertEqual(r_home.status_code, 200)
+            self.assertIn("/ops", r_home.text)
+            self.assertIn("/health", r_home.text)
+            self.assertIn("/api/ops/shipments/{awb}/chat-link", r_home.text)

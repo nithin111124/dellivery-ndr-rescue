@@ -1,6 +1,7 @@
 # Environment variables / secrets
 .env
 .env.*
+!.env.example
 
 # Dataset files & sensitive pilot briefs
 *.jsonl
