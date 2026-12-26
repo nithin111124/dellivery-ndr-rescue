@@ -40,7 +40,7 @@ uvicorn ndr_agent.app:create_default_app --factory --host 0.0.0.0 --port 8000
 - Ops Dashboard: `GET /ops` (sign in with `OPS_PASSWORD`)
 
 ### 4) Run offline unit tests
-All **76** unit tests run offline against a local fake TMS (`tests/fake_tms.py`) and fake LLMs—never touching the live sandbox (**1** of the 76 tests is skipped cleanly when `sample_conversations.jsonl` isn't present):
+All **75** unit tests run offline against a local fake TMS (`tests/fake_tms.py`) and fake LLMs—never touching the live sandbox (**1** of the 75 tests is skipped cleanly when `sample_conversations.jsonl` isn't present):
 ```bash
 python -m unittest discover -s tests -v
 ```
@@ -118,4 +118,4 @@ All variable names are listed in [.env.example](.env.example) (without real valu
 - **Checked by hand:**
   - Reviewed implementation plans, diffs, and `.gitignore` before commits; verified `.env`, API keys, `OPS_PASSWORD`, phone numbers, and dataset files stayed out of Git and logs.
   - Tested live Render + TMS sandbox flows manually in the `/c/{chat_token}` web chat and `/ops` dashboard across English, Hindi, Tamil, `ADDRESS_ISSUE` (invalid then valid pincode), post-resolved cancel/change requests, abuse close, and a Telnyx test call to `VOICE_TEST_NUMBER`.
-  - Reviewed real-LLM eval outputs (`scripts/eval_en.py`, `scripts/eval_all.py`, `scripts/eval_custom_25.py`) and verified the offline unit test suite passes (**76/76** tests; **1** skipped without `sample_conversations.jsonl`).
+  - Reviewed real-LLM eval outputs (`scripts/eval_en.py`, `scripts/eval_all.py`, `scripts/eval_custom_25.py`) and verified the offline unit test suite passes (**75/75** tests; **1** skipped without `sample_conversations.jsonl`).
