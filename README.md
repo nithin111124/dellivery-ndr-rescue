@@ -116,6 +116,8 @@ All variable names are listed in [.env.example](.env.example) (without real valu
 - **Claude chat:** Guided project planning, prompt design, architecture decisions, and code reviews.
 - **Gemini in the app:** Runs at runtime via `GeminiExtractor` (`GEMINI_API_KEY` / `LLM_API_KEY`, plus `LLM_FALLBACK_MODEL`) strictly to extract structured `intent`, relative `day_offset`/`weekday`, and `slot` from masked customer text.
 - **Checked by hand:**
-  - Reviewed implementation plans, diffs, and `.gitignore` before commits; verified `.env`, API keys, `OPS_PASSWORD`, phone numbers, and dataset files stayed out of Git and logs.
-  - Tested live Render + TMS sandbox flows manually in the `/c/{chat_token}` web chat and `/ops` dashboard across English, Hindi, Tamil, `ADDRESS_ISSUE` (invalid then valid pincode), post-resolved cancel/change requests, abuse close, and a Telnyx test call to `VOICE_TEST_NUMBER`.
-  - Reviewed real-LLM eval outputs (`scripts/eval_en.py`, `scripts/eval_all.py`, `scripts/eval_custom_25.py`) and verified the offline unit test suite passes (**75/75** tests; **1** skipped without `sample_conversations.jsonl`).
+  - Tried the live web chat on phone and laptop: booking, confirmation, cancel after booking, and an abusive message.
+  - Tried ops takeover, reply and release on the live dashboard.
+  - Answered a Telnyx reminder call on my own phone.
+  - Set up Render, its environment variables and the Telnyx app, and sent deploy logs for debugging.
+  - Unit tests, evals and secret scans were run by AI tools; I reviewed their summaries.
