@@ -58,7 +58,7 @@ python scripts/eval_all.py
 ## 3. Test Login
 
 To inspect the live Ops Dashboard at https://dellivery-ndr-rescue-7qv7.onrender.com/ops:
-- **Password:** password provided in the submission form.
+- **Demo reviewer password:** `NdrReview2027` (sandbox data only).
 - Once signed in, you can filter conversations (`Needs attention`, `All`, `Active`, `Resolved`, `Abusive closed`), click any AWB to open the right-hand drawer (chat thread, shipment timeline, reply box, and `Take over` / `Release` switch), and open a customer's `/c/{chat_token}` web chat link.
 
 ---
